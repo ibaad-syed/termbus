@@ -72,8 +72,14 @@ export class MachineTimeoutError extends TermbusError {
   }
 }
 
+/**
+ * Where the shared SSH connections' sockets live. A Unix socket path must
+ * stay under 104 bytes and ssh appends a 40-character hash, so a long home
+ * falls back to a short private folder in /tmp.
+ */
 export function controlDir(home = homedir()): string {
-  return join(home, '.termbus', 'ssh')
+  const dir = join(home, '.termbus', 'ssh')
+  return dir.length + 41 < 100 ? dir : `/tmp/termbus-ssh-${process.getuid?.() ?? 'u'}`
 }
 
 /**
@@ -121,8 +127,9 @@ export async function sshRun(
   const entry = ctx.reg.machines[machine]
   if (!entry) throw new TermbusError(`no machine "${machine}" — see \`termbus machine list\``)
   const dir = ctx.controlDir ?? controlDir()
-  if (!ctx.run) mkdirSync(dir, { recursive: true, mode: 0o700 })
   const run = ctx.run ?? defaultRunner
+  // real ssh needs the folder; a stubbed runner (tests) never touches the disk
+  if (run === defaultRunner) mkdirSync(dir, { recursive: true, mode: 0o700 })
   const timeoutMs = opts.timeoutMs ?? 15_000
   const res = await run('ssh', [...sshOptions(dir), entry.ssh, command], { timeoutMs, input: opts.input })
   if (res.timedOut) throw new MachineTimeoutError(machine, timeoutMs)

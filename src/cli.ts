@@ -4,7 +4,7 @@ import { TermbusError } from './core/errors.js'
 const HELP = `termbus — talk between terminal panes (iTerm2)
 
 Usage:
-  termbus list [--json]                    panes: label, occupant, busy state
+  termbus list [--json] [--here]           panes: label, occupant, busy state (every Mac you added; --here = this one)
   termbus check <target> [--lines N]       read a pane's screen
   termbus send <target> <text> [--raw] [--no-submit] [--queue] [--wait] [--timeout S] [--force] [--plain]
   termbus ask <target> <prompt> [--timeout S] [--mailbox] [--queue] [--wait] [--force] [--plain]
@@ -15,6 +15,10 @@ Usage:
   termbus watch [target ...] [--interval S] [--notify] [--push <target>]
   termbus bridge --relay <url> --secret <s>  connect this Mac to termbus-hq
   termbus restore [--dry-run] [--list]     reopen agents from before a restart, each resuming its conversation
+  termbus restore --on <machine>           reopen a snapshot's agents on another Mac
+  termbus machine add <name> <ssh-target>  connect another Mac (or another user on this one); also list/remove/name
+  termbus move <pane> <machine>            continue a claude/codex conversation on another Mac (branch, transcript, memory)
+  termbus memory share [path|--global]     share a project's Claude memory with your other Macs (status/sync/unshare)
   termbus snapshot [--uninstall]           agents are remembered automatically; this saves now (or turns it off)
   termbus update                           install the latest termbus and restart its background services (also: --update)
   termbus --version                        print the installed version
@@ -36,7 +40,9 @@ Agents: claude, codex and devin are built in (devin state detection is
 preliminary); more types go in ~/.termbus/agents.json — see the README.
 
 Targets: session id, label (w1.t2.p1), tty (ttys009), title substring, or "self".
-Groups (send/broadcast): @<department>, @all (every agent but you), or a,b,c.
+Another Mac: <machine>:<target> (mini:w1.t2.p1). Unprefixed = this Mac.
+Groups (send/broadcast): @<department>, @all (every agent but you), or a,b,c;
+on another Mac: @all@mini, @api@mini; everywhere: @all@*.
 Never re-send after a timeout — use \`termbus check\` and keep waiting.`
 
 async function main(): Promise<void> {

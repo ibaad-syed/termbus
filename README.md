@@ -77,6 +77,27 @@ termbus unmark w1.t2.p1          # back to automatic detection
 
 A mark is bound to the program it was made on (pid + start time): it wins over process detection only while that program runs, so once it exits — or the pane runs something else — the mark stops applying and nothing meant for the agent is typed into whatever replaced it. Marking a shell, `ssh`, a REPL or an editor needs `--force`. Marks live in `~/.termbus/marks.json` (`TERMBUS_MARKS_FILE`), show as `kind*` in `termbus list` (`"marked": true` in `--json`), follow panes through `termbus restore`, and can be set from HQ — by you only (never the Conductor), never on a shell/ssh/REPL pane, and only while this Mac allows it with `termbus bridge --allow-exec` (withdrawing that consent also disables HQ-made marks), since a marked pane receives HQ messages; unmarking from HQ always works.
 
+## Multiple Macs
+
+A laptop and an always-on Mac mini? Two users on one Mac? Each **seat** (one user on one Mac) gets a short name, and agents on any seat can see and message agents on the others — over plain SSH, no daemon, nothing listening.
+
+```sh
+termbus machine add mini aaron@aarons-mac-mini     # any SSH target: a Tailscale name, user@host.local, an ~/.ssh/config alias
+termbus list                                       # every seat, with a MACHINE column (offline seats say so; --here = this Mac only)
+termbus ask mini:w1.t2.p1 "run the tests" --timeout 300
+termbus broadcast @all@mini "pull main"            # a group on another seat; @api@mini for a department there; @all@* everywhere
+termbus move w1.t3.p1 mini                         # continue this conversation on the mini
+termbus restore --on mini                          # reopen a whole snapshot of agents there
+termbus memory share                               # this project's Claude memory, the same on every seat
+```
+
+- **Addresses.** `mini:w1.t2.p1` is a pane on the seat called `mini`; an unprefixed target is this Mac, exactly as before. Messages carry the seat: `from=laptop:w1.t6.p1`, so a receiving agent replies with `termbus send laptop:w1.t6.p1 …`.
+- **Setup does the fiddly parts.** `machine add` checks Tailscale (offers `brew install --cask tailscale`, asking first, and opens it for sign-in), checks Remote Login on this Mac (opens the exact System Settings pane — turning it on needs an admin password, so you do that), makes an SSH key if there is none, and gets it onto the other Mac: in your own terminal it runs `ssh-copy-id` and **you** type that Mac's password; an agent running it stops and tells you the command instead — no password ever passes through an agent. It installs or updates termbus there (`--from-local` sends this exact copy), installs the skill, has the other Mac register this one (and asks before authorizing its key here), and checks both directions. `machine list`, `machine remove <name>`, `machine name <name>`.
+- **Fast and never hanging.** One shared SSH connection per seat (ControlMaster, 60 s), a 3 s connect timeout: an offline Mac shows `offline` in `list`, and a target on it fails at once with a clear error (exit 6).
+- **Memory follows the project, not the folder.** Claude Code keeps memory per folder (`~/.claude/projects/-Users-<you>-…/memory`), so another user name means empty memory. `termbus memory share` keeps one copy per project in `~/.termbus/shared`, keyed by the repo's git remote, and maps it to each seat's own folder (a seat finds its checkout of the same repo by itself). `memory share --global` adds `~/.claude/CLAUDE.md` and `~/.claude/skills`. The background service syncs it every minute, per file: newer wins and the other version is kept beside it as `name.conflict-<seat>-<time>.md`; a deletion travels only when the other side had not changed the file. Sharing copies — it never moves or deletes your files. Departments and snapshots are mirrored per seat too.
+- **Move and restore.** `move` refuses a dirty tree (`--allow-dirty` to leave changes behind), pushes the branch, checks it out on the other seat (cloning if needed), copies the transcript and its tool results with `/Users/<you>` rewritten for the other user (copies only — originals untouched), copies the project memory (missing files only), and resumes it there in a new iTerm2 window with the same permission flags. The pane here keeps running: close it, or the two copies drift apart. `restore --on` does the same for every agent of a snapshot and adds it to the other seat's snapshots (backed up first; its own are kept).
+- **Nothing changes without it.** Without `~/.termbus/machines.json` termbus behaves exactly as a one-Mac install. The HQ bridge now sends a `seat` field with each sync, so HQ can tell two Macs (or two users) on one secret apart.
+
 ## Survive a restart
 
 Restart your Mac (or quit iTerm2) and your agents normally vanish — you're left re-opening panes and hunting for `--resume` IDs. termbus remembers them instead:

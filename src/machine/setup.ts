@@ -221,8 +221,17 @@ export async function addMachine(deps: SetupDeps, name: string, target: string, 
   // 5. what is on the other side; install or update termbus there
   let facts = parseFacts((await ssh(deps, target, factsScript())).stdout)
   if (!facts.home) throw new TermbusError(`could not read the home folder on ${target} — is it a Mac with zsh?`)
-  if (!facts.termbus || !facts.version || compareVersions(facts.version, deps.version) < 0) {
-    const what = facts.version ? `termbus ${facts.version} there is older than ${deps.version}` : `termbus is not installed on ${target}`
+  // a newer version without seats (another branch, a fork) needs this one too
+  const seatless = async () =>
+    facts.node && facts.cli ? (await ssh(deps, target, [facts.node, facts.cli, 'seat', '--json'].map(shellQuote).join(' '))).code !== 0 : true
+  const needsInstall =
+    !facts.termbus || !facts.version || compareVersions(facts.version, deps.version) < 0 || (await seatless())
+  if (needsInstall) {
+    const what = !facts.version
+      ? `termbus is not installed on ${target}`
+      : compareVersions(facts.version, deps.version) < 0
+        ? `termbus ${facts.version} there is older than ${deps.version}`
+        : `termbus ${facts.version} there has no multi-Mac support`
     if (!facts.node) throw new TermbusError(`${what}, and Node.js is not installed there — install Node ≥ 20 on that Mac (e.g. \`brew install node\`), then run this again`)
     if (await deps.confirm(`${what}. Install termbus ${deps.version} there${opts.fromLocal ? ' (this copy)' : ''}?`)) {
       await installRemote(deps, target, opts.fromLocal === true)

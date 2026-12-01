@@ -16,10 +16,11 @@ interface World {
   confirmAnswers: boolean
   interactive: boolean
   pingOk: boolean
+  seatless: boolean
 }
 
 function harness(w: Partial<World> = {}) {
-  const world: World = { keyAuthorized: true, remoteVersion: '0.6.0', tailscale: 'running', sshHere: true, confirmAnswers: true, interactive: true, pingOk: true, ...w }
+  const world: World = { keyAuthorized: true, remoteVersion: '0.6.0', tailscale: 'running', sshHere: true, confirmAnswers: true, interactive: true, pingOk: true, seatless: false, ...w }
   const home = mkdtempSync(join(tmpdir(), 'tb-setup-'))
   mkdirSync(join(home, '.ssh'), { recursive: true })
   writeFileSync(join(home, '.ssh', 'id_ed25519.pub'), 'ssh-ed25519 AAAAmine me@laptop\n')
@@ -55,6 +56,7 @@ function harness(w: Partial<World> = {}) {
       if (cmd.includes(' machine link ')) return ok(JSON.stringify({ self: { name: 'mini', seat: 'aaron@aarons-mac-mini' } }))
       if (cmd.includes(' machine ping ')) return ok(JSON.stringify(world.pingOk ? { ok: true, seat: 'me@laptop' } : { ok: false, error: 'machine "laptop" is offline or unreachable' }))
       if (cmd.includes(' install-skill')) return ok('installed')
+      if (cmd.endsWith(' seat --json')) return world.seatless ? { code: 1, stdout: '', stderr: 'termbus: unknown command "seat"' } : ok('{}')
       return ok()
     }
     return ok()
@@ -123,6 +125,12 @@ describe('machine add', () => {
     expect(remoteCmds(h.calls).some((c) => c.includes('npm install -g termbus@0.6.0'))).toBe(true)
     // no tailnet: the way back is <user>@<host>.local
     expect(remoteCmds(h.calls).find((c) => c.includes(' machine link '))).toContain('--peer-ssh me@ibrahims-macbook-pro.local')
+  })
+
+  it('a same-or-newer termbus without seat support is offered the update too', async () => {
+    const h = harness({ remoteVersion: '0.6.1', seatless: true })
+    await addMachine(h.deps, 'mini', 'aaron@mini')
+    expect(h.questions.some((q) => /0\.6\.1 there has no multi-Mac support/.test(q))).toBe(true)
   })
 
   it('declining everything still registers the seat when termbus is there; the key is not authorized', async () => {
