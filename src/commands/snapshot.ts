@@ -128,6 +128,7 @@ export async function cmdSnapshot(argv: string[]): Promise<void> {
   }
   console.log(`snapshotting every ${interval}s → ${snapshotFile()} (Ctrl-C to stop)`)
   let lastMemorySync = 0
+  let memoryEvery = 0 // first round right away
   for (;;) {
     try {
       await takeSnapshot(true)
@@ -136,8 +137,10 @@ export async function cmdSnapshot(argv: string[]): Promise<void> {
     }
     // shared memory rides on this service: once a minute, only when
     // `termbus memory share` turned it on (memory.json exists)
-    if (Date.now() - lastMemorySync >= 60_000) {
+    if (Date.now() - lastMemorySync >= memoryEvery) {
       lastMemorySync = Date.now()
+      // a minute, give or take: two Macs started together drift apart instead of colliding every round
+      memoryEvery = 60_000 + Math.floor(Math.random() * 20_000)
       try {
         const { runSync } = await import('./memory.js')
         const r = await runSync()

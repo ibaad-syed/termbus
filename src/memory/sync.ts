@@ -52,6 +52,8 @@ export interface PairResult {
   pair: string
   actions: MergeAction[]
   error?: string
+  /** the other seat was in a sync round of its own; next minute */
+  busy?: boolean
 }
 
 /** Merge two local folders against their last synced state; returns what it did. */
@@ -96,14 +98,41 @@ export async function syncWithSeat(
 ): Promise<PairResult> {
   const entry = reg.machines[machine]
   const ctx = { reg, run, controlDir: controlDir(paths.home) }
+  // either seat may start a sync with the other; the other's lock keeps it to one at a time
+  const lock = await runTermbus(ctx, machine, ['memory', 'lock', '--holder', reg.self.seat], { timeoutMs: 30_000 })
+  if (lock.code !== 0) throw new Error(lock.stderr.trim().split('\n')[0] || `memory lock exited ${lock.code}`)
+  if (!parseRemoteJson<{ ok: boolean }>(machine, lock).ok) return { pair: machine, actions: [], busy: true }
+  try {
+    return await syncLocked(paths, reg, machine, run, now, ctx)
+  } finally {
+    await runTermbus(ctx, machine, ['memory', 'unlock', '--holder', reg.self.seat], { timeoutMs: 30_000 }).catch(() => {})
+  }
+}
+
+async function syncLocked(
+  paths: MemoryPaths,
+  reg: Registry,
+  machine: string,
+  run: Runner,
+  now: Date,
+  ctx: { reg: Registry; run: Runner; controlDir: string },
+): Promise<PairResult> {
+  const entry = reg.machines[machine]
   const res = await runTermbus(ctx, machine, ['memory', 'manifest', '--json'], { timeoutMs: 30_000 })
   if (res.code !== 0) throw new Error(res.stderr.trim().split('\n')[0] || `memory manifest exited ${res.code}`)
   const remote = parseRemoteJson<Manifest>(machine, res)
-  const baseFile = join(paths.store, '.sync', `peer-${machine}.json`)
+  // both seats keep the same base for the pair (by seat id), so whichever
+  // starts the next sync sees the same "last synced" state
+  const baseFile = peerBaseFile(paths, entry.seat ?? machine)
   const local = manifestOf(paths.store)
   const { actions, nextBase } = planMerge(local, remote, readJson<Manifest>(baseFile, {}), { a: reg.self.name, b: machine }, now)
-  if (actions.length === 0) {
+  const saveBase = async () => {
     writeJson(baseFile, nextBase)
+    const r = await runTermbus(ctx, machine, ['memory', 'set-base', reg.self.seat], { input: JSON.stringify(nextBase), timeoutMs: 30_000 })
+    if (r.code !== 0) throw new Error(`could not record the sync on ${machine}: ${r.stderr.trim().split('\n')[0] ?? ''}`)
+  }
+  if (actions.length === 0) {
+    await saveBase()
     return { pair: machine, actions }
   }
   const staging = join(paths.store, '.sync', 'staging', machine)
@@ -157,8 +186,48 @@ export async function syncWithSeat(
     rmSync(listFile, { force: true })
     rmSync(staging, { recursive: true, force: true })
   }
-  writeJson(baseFile, nextBase)
+  await saveBase()
   return { pair: machine, actions }
+}
+
+const safeName = (s: string) => s.replace(/[^a-zA-Z0-9@._-]+/g, '-')
+
+export function peerBaseFile(paths: MemoryPaths, peerSeat: string): string {
+  return join(paths.store, '.sync', `peer-${safeName(peerSeat)}.json`)
+}
+
+/** `memory set-base <seat>` on the receiving seat: the pair's new base, from stdin. */
+export function setPeerBase(paths: MemoryPaths, peerSeat: string, base: Manifest): void {
+  writeJson(peerBaseFile(paths, peerSeat), base)
+}
+
+/** One sync round at a time per seat, local or started by another seat. Stale after 5 minutes. */
+export function tryLock(paths: MemoryPaths, holder: string): boolean {
+  const lock = join(paths.store, '.sync', 'lock')
+  mkdirSync(dirname(lock), { recursive: true })
+  try {
+    mkdirSync(lock)
+  } catch {
+    try {
+      if (Date.now() - statSync(lock).mtimeMs < 5 * 60_000) return false
+      rmSync(lock, { recursive: true, force: true })
+      mkdirSync(lock)
+    } catch {
+      return false
+    }
+  }
+  writeFileSync(join(lock, 'holder'), holder)
+  return true
+}
+
+export function unlock(paths: MemoryPaths, holder: string): void {
+  const lock = join(paths.store, '.sync', 'lock')
+  try {
+    if (readFileSync(join(lock, 'holder'), 'utf8') !== holder) return
+  } catch {
+    return
+  }
+  rmSync(lock, { recursive: true, force: true })
 }
 
 /** `memory trash` on the receiving seat: move these store paths to the trash. */
@@ -251,19 +320,8 @@ export async function syncMemory(o: {
   const cfg = loadMemoryConfig(o.paths.config)
   if (!cfg) return null
   const now = o.now ?? new Date()
-  const lock = join(o.paths.store, '.sync', 'lock')
-  mkdirSync(dirname(lock), { recursive: true })
-  try {
-    mkdirSync(lock)
-  } catch {
-    try {
-      if (Date.now() - statSync(lock).mtimeMs < 5 * 60_000) return null // another round is running
-      rmSync(lock, { recursive: true, force: true })
-      mkdirSync(lock)
-    } catch {
-      return null
-    }
-  }
+  const holder = `${o.reg?.self.seat ?? 'local'}#${process.pid}`
+  if (!tryLock(o.paths, holder)) return null // a round is running here, or another seat is syncing with this one
   const report: SyncReport = { folds: [], peers: [], skipped: [] }
   try {
     const selfName = o.reg?.self.name ?? 'local'
@@ -288,15 +346,10 @@ export async function syncMemory(o: {
     if (o.reg && o.seatFiles) mirrorSeatFiles(o.paths, o.reg.self.seat, o.seatFiles)
     if (o.reg && o.remote !== false) {
       for (const machine of otherSeats(o.reg)) {
-        const theirs = o.reg.machines[machine].seat
-        // of each pair, the seat with the smaller id starts the sync, so two
-        // Macs never sync the same pair at the same time
-        if (theirs && theirs <= o.reg.self.seat) {
-          report.skipped.push(`${machine} (it syncs with this Mac)`)
-          continue
-        }
         try {
-          report.peers.push(await syncWithSeat(o.paths, o.reg, machine, o.run, now))
+          const r = await syncWithSeat(o.paths, o.reg, machine, o.run, now)
+          if (r.busy) report.skipped.push(`${machine} (busy with a sync of its own; next round)`)
+          else report.peers.push(r)
         } catch (e) {
           report.peers.push({ pair: machine, actions: [], error: e instanceof Error ? e.message : String(e) })
         }
@@ -304,7 +357,7 @@ export async function syncMemory(o: {
       if (report.peers.some((p) => p.actions.length > 0)) fold()
     }
   } finally {
-    rmSync(lock, { recursive: true, force: true })
+    unlock(o.paths, holder)
   }
   return report
 }

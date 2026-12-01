@@ -121,8 +121,11 @@ Opt-in per project: `termbus memory share [path]` (default: cwd's repo). Global:
   - deleted on one side and unchanged on the other → deleted there too (moved to `~/.termbus/shared/.trash/`);
   - deleted on one side and changed on the other → the change wins.
   Steps: Claude dir ↔ store (per mapped project, and global), then store ↔ each online seat's store (rsync over
-  the same SSH master with `--files-from`, preserving times). Of each pair, the seat with the smaller seat id
-  initiates, so two Macs never sync the same pair at once; a local lock keeps one sync per seat.
+  the same SSH master with `--files-from`, preserving times). Either seat may start a sync with the other (so it
+  works when only one direction is reachable): it takes the other seat's sync lock first (`memory lock`, the same
+  lock that seat's own rounds take; busy = try next round), and afterwards both seats store the same base for the
+  pair, keyed by seat id (`memory set-base`), so whichever starts next sees the same "last synced" state. The
+  service runs a round every 60–80 s (jitter, so two Macs drift apart instead of colliding).
 - `memory status`, `memory sync` (now), `memory unshare <key>` (stops syncing; files stay).
 
 ## Move and restore across seats
@@ -149,7 +152,8 @@ Path mapping: a path under the source home maps to the same path under the targe
 `termbus restore [--generation N] --on <machine> [--allow-dirty] [--dry-run]`: the same per agent (git once per
 repo; an agent whose repo cannot be synced is skipped with the reason), then the generation (paths rewritten,
 `instance: "from:<seat>"`, `seat` kept) is merged into the target's `snapshots.json` with a new id after a
-backup (`snapshots.json.bak-<ts>`), keeping all its own generations (`snapshot import`), and the target runs
+backup (`snapshots.json.bak-<ts>`), keeping all its own generations (`snapshot --import`; it goes in before the running terminal's own
+generations, so it never triggers the "agents were open before iTerm restarted" notification), and the target runs
 `restore --generation <new id>`.
 
 ## HQ bridge

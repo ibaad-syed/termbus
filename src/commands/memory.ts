@@ -23,7 +23,7 @@ memory on every Mac. Sharing copies; it never moves or deletes your files.`
 export async function cmdMemory(argv: string[]): Promise<void> {
   const { values, positionals } = parseArgs({
     args: argv,
-    options: { global: { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
+    options: { global: { type: 'boolean' }, json: { type: 'boolean' }, holder: { type: 'string' }, help: { type: 'boolean', short: 'h' } },
     allowPositionals: true,
   })
   const [sub, arg] = positionals
@@ -106,6 +106,24 @@ export async function cmdMemory(argv: string[]): Promise<void> {
     case 'manifest':
       console.log(JSON.stringify(manifestOf(paths.store)))
       return
+    case 'lock': {
+      const { tryLock } = await import('../memory/sync.js')
+      console.log(JSON.stringify({ ok: tryLock(paths, `${values.holder ?? 'peer'}#remote`) }))
+      return
+    }
+    case 'unlock': {
+      const { unlock } = await import('../memory/sync.js')
+      unlock(paths, `${values.holder ?? 'peer'}#remote`)
+      console.log('{}')
+      return
+    }
+    case 'set-base': {
+      if (!arg) throw new TermbusError('memory set-base <seat>')
+      const { setPeerBase } = await import('../memory/sync.js')
+      setPeerBase(paths, arg, JSON.parse(readFileSync(0, 'utf8')))
+      console.log('{}')
+      return
+    }
     case 'trash': {
       let rels: unknown
       try {

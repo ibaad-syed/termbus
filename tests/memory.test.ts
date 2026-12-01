@@ -89,13 +89,21 @@ describe('foldPair (Claude folder ↔ store)', () => {
  * Another seat simulated in a second tmp dir: `memory manifest` reads it,
  * rsync copies by the --files-from list, `memory trash` moves to its trash.
  */
-function fakeSeat(remoteHome: string): { run: Runner; calls: string[] } {
+function fakeSeat(remoteHome: string, o: { busy?: boolean } = {}): { run: Runner; calls: string[] } {
   const calls: string[] = []
   const remoteStore = join(remoteHome, '.termbus', 'shared')
   const run: Runner = async (file, args, opts) => {
     calls.push([file, ...args].join(' '))
     if (file === 'ssh') {
       const cmd = args[args.length - 1]
+      if (cmd.includes('memory lock')) return { code: 0, stdout: JSON.stringify({ ok: !o.busy }), stderr: '' }
+      if (cmd.includes('memory unlock')) return { code: 0, stdout: '{}', stderr: '' }
+      if (cmd.includes('memory set-base')) {
+        const seat = cmd.match(/set-base ([^' ]+)/)![1]
+        mkdirSync(join(remoteStore, '.sync'), { recursive: true })
+        writeFileSync(join(remoteStore, '.sync', `peer-${seat}.json`), opts!.input!)
+        return { code: 0, stdout: '{}', stderr: '' }
+      }
       if (cmd.includes('memory manifest')) return { code: 0, stdout: JSON.stringify(manifestOf(remoteStore)), stderr: '' }
       if (cmd.includes('memory trash')) {
         for (const rel of JSON.parse(opts!.input!) as string[]) {
@@ -163,13 +171,35 @@ describe('syncWithSeat (store ↔ another seat over SSH)', () => {
     expect(again.actions).toEqual([])
   })
 
-  it('the seat with the larger id leaves the pair to the other', async () => {
+  it('a seat busy with its own round is skipped, nothing transferred', async () => {
     const paths = tmpHome()
     saveMemoryConfig(paths.config, { v: 1, global: false, projects: {} })
-    const { run, calls } = fakeSeat(mkdtempSync(join(tmpdir(), 'tb-remote-')))
+    const { run, calls } = fakeSeat(mkdtempSync(join(tmpdir(), 'tb-remote-')), { busy: true })
     const r = await syncMemory({ paths, reg: regFor('z@laptop', 'b@mini'), run, now: NOW })
-    expect(r!.skipped).toEqual(['mini (it syncs with this Mac)'])
-    expect(calls).toEqual([])
+    expect(r!.skipped).toEqual(['mini (busy with a sync of its own; next round)'])
+    expect(calls.some((c) => c.includes('memory manifest') || c.startsWith('rsync'))).toBe(false)
+  })
+
+  it('both seats keep the same base, so the other may start the next sync without false conflicts', async () => {
+    const paths = tmpHome()
+    const remoteHome = mkdtempSync(join(tmpdir(), 'tb-remote-'))
+    const { run } = fakeSeat(remoteHome)
+    put(join(paths.store, 'projects/k/memory/a.md'), 'v1', 1000)
+    await syncWithSeat(paths, regFor('a@laptop', 'b@mini'), 'mini', run, NOW)
+    const here = readFileSync(join(paths.store, '.sync', 'peer-b@mini.json'), 'utf8')
+    const there = readFileSync(join(remoteHome, '.termbus/shared/.sync/peer-a@laptop.json'), 'utf8')
+    expect(JSON.parse(there)).toEqual(JSON.parse(here))
+  })
+
+  it('a local round in progress blocks another one', async () => {
+    const { tryLock, unlock } = await import('../src/memory/sync.js')
+    const paths = tmpHome()
+    expect(tryLock(paths, 'x')).toBe(true)
+    expect(tryLock(paths, 'y')).toBe(false)
+    unlock(paths, 'y') // not the holder: no effect
+    expect(tryLock(paths, 'y')).toBe(false)
+    unlock(paths, 'x')
+    expect(tryLock(paths, 'y')).toBe(true)
   })
 
   it('an offline seat is reported, not fatal', async () => {
