@@ -175,9 +175,15 @@ describe('snapshots across seats', () => {
     ])
     expect(store.nextId).toBe(4)
   })
+  it('records tab names and the seat together', () => {
+    const s = recordGeneration(emptyStore(), { instance: 'i', agents: [], tabs: [{ windowIndex: 1, tabIndex: 1, title: 'api' }], seat: 'a@b', now: 1 })
+    expect(s.generations[0]).toMatchObject({ seat: 'a@b', tabs: [{ title: 'api' }] })
+  })
   it('picks the newest generation with agents by default', () => {
     expect(pickForMove([gen(1, 'a'), gen(2, 'a', 0)])!.id).toBe(1)
     expect(pickForMove([gen(1, 'a')], 7)).toBeNull()
+    expect(pickForMove([{ ...gen(1, 'a'), pinned: 'before-trip' }, gen(2, 'a')], 'before-trip')!.id).toBe(1)
+    expect(pickForMove([gen(3, 'a')], '3')!.id).toBe(3)
   })
   it('rewrites the generation for the target: moved agents get new paths, skipped become shells', () => {
     const g = gen(5, 'i', 2)
