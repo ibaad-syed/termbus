@@ -8,7 +8,10 @@ import { occupantForPane } from '../core/occupant.js'
 import { decodeRawEscapes } from '../core/raw.js'
 import { isGroupSpec } from '../core/org.js'
 import { resolveTarget } from '../core/resolve.js'
-import { deliverToMany, printReports } from './broadcast.js'
+import { splitGroupSeats, splitSeatTarget } from '../core/machines.js'
+import { relay, runTermbus } from '../core/remote.js'
+import { explainOldRemote, forwardArgv, forwardedSender, modeArgs, remoteContext, seatRegistry, SENDER_OPTIONS, senderArgs } from '../core/seats.js'
+import { deliverAcrossSeats, deliverToMany, printReports } from './broadcast.js'
 
 const USAGE =
   'usage: termbus send <target> <text> [--raw] [--no-submit] [--queue] [--wait] [--timeout S] [--force] [--plain]\n' +
@@ -25,20 +28,57 @@ export async function cmdSend(argv: string[]): Promise<void> {
       timeout: { type: 'string' },
       'no-submit': { type: 'boolean' },
       plain: { type: 'boolean' },
+      json: { type: 'boolean' },
+      ...SENDER_OPTIONS,
     },
     allowPositionals: true,
   })
   const [target, ...textParts] = positionals
   const text = textParts.join(' ')
   if (!target || !text) throw new TermbusError(USAGE)
-  if (isGroupSpec(target, target.startsWith('@') ? undefined : await detectBackend().listPanes())) {
+  const forwarded = forwardedSender(values)
+  const reg = seatRegistry()
+  if (reg && (target.startsWith('@') || target.includes(','))) {
+    const parts = splitGroupSeats(reg, target)
+    if ([...parts.keys()].some((m) => m !== null)) {
+      if (values.raw || values['no-submit']) throw new TermbusError('--raw/--no-submit work with a single target only')
+      const r = await deliverAcrossSeats(reg, parts, 'send', text, resolveMode(values), {
+        timeoutMs: (values.timeout ? Number(values.timeout) : 300) * 1000,
+        plain: values.plain,
+      })
+      printReports(r)
+      if (!r.reports.some((x) => x.result !== 'skipped')) process.exitCode = 1
+      return
+    }
+  }
+  const seat = splitSeatTarget(reg, target)
+  if (reg && seat.machine) {
+    const panes = await detectBackend().listPanes().catch(() => [])
+    const flags = [
+      ...modeArgs(resolveMode(values)),
+      ...(values.raw ? ['--raw'] : []),
+      ...(values['no-submit'] ? ['--no-submit'] : []),
+      ...(values.plain ? ['--plain'] : []),
+      ...(values.timeout ? ['--timeout', values.timeout] : []),
+      ...senderArgs(reg, panes.find((p) => p.isSelf)?.label, await detectSenderKind()),
+    ]
+    const waitMs = values.wait ? (values.timeout ? Number(values.timeout) : 300) * 1000 : 0
+    const res = await runTermbus(remoteContext(reg), seat.machine, forwardArgv('send', flags, [seat.target, text]), {
+      timeoutMs: waitMs + 30_000,
+    })
+    relay(explainOldRemote(seat.machine, res))
+    return
+  }
+  // --json (what another seat asks for) reports per recipient, like a group send
+  if (values.json || isGroupSpec(target, target.startsWith('@') ? undefined : await detectBackend().listPanes())) {
     // "@api", "@all", "a,b,c": one message to many agents (see `broadcast`)
     if (values.raw || values['no-submit']) throw new TermbusError('--raw/--no-submit work with a single target only')
     const r = await deliverToMany(target, text, resolveMode(values), {
       timeoutMs: (values.timeout ? Number(values.timeout) : 300) * 1000,
       plain: values.plain,
+      sender: forwarded,
     })
-    printReports(r)
+    printReports(r, values.json)
     if (!r.reports.some((x) => x.result !== 'skipped')) process.exitCode = 1
     return
   }
@@ -48,7 +88,7 @@ export async function cmdSend(argv: string[]): Promise<void> {
   const timeoutMs = (values.timeout ? Number(values.timeout) : 300) * 1000
   const backend = detectBackend()
   const panes = await backend.listPanes()
-  const pane = resolveTarget(panes, target)
+  const pane = resolveTarget(panes, seat.target)
   if (pane.isSelf) throw new TermbusError('refusing to send to self (would type into this pane)')
 
   const occ = await occupantForPane(pane)
@@ -66,8 +106,8 @@ export async function cmdSend(argv: string[]): Promise<void> {
   // incremental --no-submit composition, shell targets, and --plain stay
   // byte-for-byte untouched.
   if (isAgentKind(occ.kind) && submit && !values.raw && !values.plain) {
-    const selfLabel = panes.find((p) => p.isSelf)?.label ?? 'external'
-    payload = `${buildEnvelope({ label: selfLabel, kind: await detectSenderKind() }, envelopeId())} ${payload}`
+    const sender = forwarded ?? { label: panes.find((p) => p.isSelf)?.label ?? 'external', kind: await detectSenderKind() }
+    payload = `${buildEnvelope(sender, envelopeId())} ${payload}`
   }
   await backend.sendText(pane.id, payload, submit)
 

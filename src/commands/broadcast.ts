@@ -2,7 +2,10 @@ import { parseArgs } from 'node:util'
 import { detectBackend } from '../backends/detect.js'
 import { defaultClock } from '../core/ask.js'
 import { ensureDeliverable, isAgentKind, paneState, resolveMode, type DeliveryMode } from '../core/delivery.js'
-import { buildEnvelope, detectSenderKind, envelopeId } from '../core/envelope.js'
+import { buildEnvelope, detectSenderKind, envelopeId, type Sender } from '../core/envelope.js'
+import { splitGroupSeats, type Registry } from '../core/machines.js'
+import { parseRemoteJson, runTermbus } from '../core/remote.js'
+import { explainOldRemote, forwardArgv, forwardedSender, modeArgs, remoteContext, seatRegistry, SENDER_OPTIONS, senderArgs } from '../core/seats.js'
 import { TermbusError } from '../core/errors.js'
 import { occupantForPane } from '../core/occupant.js'
 import { loadOrg, resolveGroupTargets } from '../core/org.js'
@@ -22,7 +25,7 @@ export function groupPrefix(group: string | null, count: number): string {
 }
 
 export interface DeliveryReport {
-  pane: Pane
+  pane: Pick<Pane, 'label' | 'title'> & Partial<Pane>
   result: 'sent' | 'queued' | 'skipped'
   reason?: string
 }
@@ -36,7 +39,7 @@ export async function deliverToMany(
   spec: string,
   text: string,
   mode: DeliveryMode,
-  opts: { timeoutMs: number; plain?: boolean },
+  opts: { timeoutMs: number; plain?: boolean; sender?: Sender | null },
 ): Promise<{ reports: DeliveryReport[]; missing: string[]; group: string | null }> {
   const backend = detectBackend()
   const panes = await backend.listPanes()
@@ -45,8 +48,7 @@ export async function deliverToMany(
   const isAgent = (p: Pane) => isAgentKind(occ.get(p.id)?.kind ?? 'unknown')
   const { panes: targets, group, missing } = resolveGroupTargets(panes, loadOrg(), spec, isAgent)
   if (targets.length === 0 && missing.length === 0) throw new TermbusError(`no agents matched "${spec}"`)
-  const selfLabel = panes.find((p) => p.isSelf)?.label ?? 'external'
-  const senderKind = await detectSenderKind()
+  const sender: Sender = opts.sender ?? { label: panes.find((p) => p.isSelf)?.label ?? 'external', kind: await detectSenderKind() }
   const prefix = groupPrefix(group, targets.length)
   const reports: DeliveryReport[] = []
   for (const pane of targets) {
@@ -69,7 +71,7 @@ export async function deliverToMany(
         continue
       }
       const body = `${prefix}${text.replace(/[\u0000-\u001f\u007f]+/g, ' ')}`
-      const payload = opts.plain ? body : `${buildEnvelope({ label: selfLabel, kind: senderKind }, envelopeId())} ${body}`
+      const payload = opts.plain ? body : `${buildEnvelope(sender, envelopeId())} ${body}`
       await backend.sendText(pane.id, payload, false)
       // Enter separately, and only if it's still an agent with no dialog up
       await defaultClock.sleep(200)
@@ -87,7 +89,13 @@ export async function deliverToMany(
   return { reports, missing, group }
 }
 
-export function printReports(r: { reports: DeliveryReport[]; missing: string[] }): void {
+export function printReports(r: { reports: DeliveryReport[]; missing: string[] }, json = false): void {
+  if (json) {
+    // what another seat reads back when it forwarded the message here
+    const reports = r.reports.map((x) => ({ label: x.pane.label, title: x.pane.title, result: x.result, ...(x.reason ? { reason: x.reason } : {}) }))
+    console.log(JSON.stringify({ reports, missing: r.missing }))
+    return
+  }
   for (const x of r.reports) {
     const what = x.result === 'queued' ? 'queued (busy)' : x.result
     console.log(`  ${what.padEnd(13)} ${x.pane.label.padEnd(10)} ${x.pane.title}${x.reason ? `  — ${x.reason}` : ''}`)
@@ -106,6 +114,8 @@ export async function cmdBroadcast(argv: string[]): Promise<void> {
       queue: { type: 'boolean' },
       timeout: { type: 'string' },
       plain: { type: 'boolean' },
+      json: { type: 'boolean' },
+      ...SENDER_OPTIONS,
     },
     allowPositionals: true,
   })
@@ -114,10 +124,69 @@ export async function cmdBroadcast(argv: string[]): Promise<void> {
   if (!spec || !text) throw new TermbusError(USAGE)
   // broadcast never refuses busy agents by default: it queues
   const mode: DeliveryMode = values.wait || values.force ? resolveMode(values) : 'queue'
-  const r = await deliverToMany(spec, text, mode, {
-    timeoutMs: (values.timeout ? Number(values.timeout) : 300) * 1000,
-    plain: values.plain,
-  })
-  printReports(r)
+  const timeoutMs = (values.timeout ? Number(values.timeout) : 300) * 1000
+  const reg = seatRegistry()
+  const seatParts = reg ? splitGroupSeats(reg, spec) : null
+  const r =
+    reg && seatParts && [...seatParts.keys()].some((m) => m !== null)
+      ? await deliverAcrossSeats(reg, seatParts, 'broadcast', text, mode, { timeoutMs, plain: values.plain })
+      : await deliverToMany(spec, text, mode, { timeoutMs, plain: values.plain, sender: forwardedSender(values) })
+  printReports(r, values.json)
   if (!r.reports.some((x) => x.result !== 'skipped')) process.exitCode = 1
+}
+
+/**
+ * A group spec that names other seats (`@all@mini`, `mini:w1.t1.p1,w1.t2.p1`):
+ * this seat's share is delivered here, each other seat's share in one
+ * forwarded command there. Recipients everywhere see this pane as the sender
+ * (`from=laptop:w1.t6.p1`). An offline seat is reported, never waited on.
+ */
+export async function deliverAcrossSeats(
+  reg: Registry,
+  parts: Map<string | null, string>,
+  cmd: 'send' | 'broadcast',
+  text: string,
+  mode: DeliveryMode,
+  opts: { timeoutMs: number; plain?: boolean },
+): Promise<{ reports: DeliveryReport[]; missing: string[]; group: string | null }> {
+  const panes = await detectBackend().listPanes().catch(() => [] as Pane[])
+  const selfLabel = panes.find((p) => p.isSelf)?.label
+  const kind = await detectSenderKind()
+  const ctx = remoteContext(reg)
+  const results = await Promise.all(
+    [...parts].map(async ([machine, spec]) => {
+      if (machine === null) {
+        try {
+          return await deliverToMany(spec, text, mode, {
+            ...opts,
+            sender: { label: `${reg.self.name}:${selfLabel ?? 'external'}`, kind },
+          })
+        } catch (e) {
+          return { reports: [{ pane: { label: spec, title: '' }, result: 'skipped' as const, reason: e instanceof Error ? e.message.split('\n')[0] : String(e) }], missing: [], group: null }
+        }
+      }
+      const flags = [
+        ...(cmd === 'broadcast' && mode === 'queue' ? [] : modeArgs(mode)),
+        ...(opts.plain ? ['--plain'] : []),
+        '--timeout', String(Math.round(opts.timeoutMs / 1000)),
+        '--json',
+        ...senderArgs(reg, selfLabel, kind),
+      ]
+      try {
+        const res = explainOldRemote(
+          machine,
+          await runTermbus(ctx, machine, forwardArgv(cmd, flags, [spec, text]), { timeoutMs: (mode === 'wait' ? opts.timeoutMs : 0) + 60_000 }),
+        )
+        const j = parseRemoteJson<{ reports: Array<{ label: string; title: string; result: DeliveryReport['result']; reason?: string }>; missing: string[] }>(machine, res)
+        return {
+          reports: j.reports.map((x) => ({ pane: { label: `${machine}:${x.label}`, title: x.title }, result: x.result, ...(x.reason ? { reason: x.reason } : {}) })),
+          missing: j.missing.map((m) => `${machine}:${m}`),
+          group: null,
+        }
+      } catch (e) {
+        return { reports: [{ pane: { label: `${machine}:${spec}`, title: '' }, result: 'skipped' as const, reason: e instanceof Error ? e.message.split('\n')[0] : String(e) }], missing: [], group: null }
+      }
+    }),
+  )
+  return { reports: results.flatMap((r) => r.reports), missing: results.flatMap((r) => r.missing), group: null }
 }

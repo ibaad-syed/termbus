@@ -10,6 +10,9 @@ import { TermbusError } from '../core/errors.js'
 import { occupantForPane } from '../core/occupant.js'
 import { resolveTarget } from '../core/resolve.js'
 import type { AskResult, Backend, Pane } from '../core/types.js'
+import { splitSeatTarget, type Registry } from '../core/machines.js'
+import { relay, runTermbus, type RunResult } from '../core/remote.js'
+import { explainOldRemote, forwardArgv, forwardedSender, modeArgs, remoteContext, seatRegistry, SENDER_OPTIONS, senderArgs } from '../core/seats.js'
 
 function makeDeps(backend: Backend): AskDeps {
   return {
@@ -82,6 +85,7 @@ export async function cmdAsk(argv: string[]): Promise<void> {
       'on-permission': { type: 'string' },
       plain: { type: 'boolean' },
       batch: { type: 'string' },
+      ...SENDER_OPTIONS,
     },
     allowPositionals: true,
   })
@@ -93,10 +97,24 @@ export async function cmdAsk(argv: string[]): Promise<void> {
   const backend = detectBackend()
   const deps = makeDeps(backend)
   const panes = await backend.listPanes()
+  const senderKind = await detectSenderKind()
   const sender: Sender | null = values.plain
     ? null
-    : { label: panes.find((p) => p.isSelf)?.label ?? 'external', kind: await detectSenderKind() }
+    : (forwardedSender(values) ?? { label: panes.find((p) => p.isSelf)?.label ?? 'external', kind: senderKind })
   const opts = { timeoutMs, mailbox: Boolean(values.mailbox), mode: resolveMode(values), onPermission, sender }
+  const reg = seatRegistry()
+  // the same ask, run on the seat the target lives on
+  const askRemote = (machine: string, target: string, prompt: string): Promise<RunResult> =>
+    remoteAsk(reg!, machine, target, prompt, {
+      timeout: values.timeout,
+      mailbox: values.mailbox,
+      plain: values.plain,
+      onPermission: values['on-permission'],
+      mode: opts.mode,
+      selfLabel: panes.find((p) => p.isSelf)?.label,
+      kind: senderKind,
+      timeoutMs,
+    })
 
   if (values.batch) {
     let map: Record<string, string>
@@ -108,6 +126,14 @@ export async function cmdAsk(argv: string[]): Promise<void> {
     const results = await Promise.all(
       Object.entries(map).map(async ([name, prompt]) => {
         try {
+          const seat = splitSeatTarget(reg, name)
+          if (reg && seat.machine) {
+            const res = await askRemote(seat.machine, seat.target, prompt)
+            if (res.code === 0 || res.code === 5 || (res.code === 1 && /^\[exit \d+\]/m.test(res.stderr))) {
+              return { name, output: res.stdout.replace(/\n$/, ''), ...(res.code === 5 ? { status: 'awaiting-input' } : {}) }
+            }
+            return { name, error: res.stderr.trim() || `exit ${res.code}` }
+          }
           const r = await askPane(deps, panes, name, prompt, opts)
           return { name, output: r.response, exitCode: r.exitCode, status: r.status }
         } catch (err) {
@@ -123,6 +149,11 @@ export async function cmdAsk(argv: string[]): Promise<void> {
   const prompt = promptParts.join(' ')
   if (!target || !prompt) {
     throw new TermbusError('usage: termbus ask <target> <prompt> [--timeout S] [--mailbox] [--queue] [--wait] [--force] | termbus ask --batch <json>')
+  }
+  const seat = splitSeatTarget(reg, target)
+  if (reg && seat.machine) {
+    relay(await askRemote(seat.machine, seat.target, prompt))
+    return
   }
   const res = await askPane(deps, panes, target, prompt, opts)
   if (res.status === 'awaiting-input') {
@@ -141,4 +172,33 @@ export async function cmdAsk(argv: string[]): Promise<void> {
     console.error(`[exit ${res.exitCode}]`)
     process.exitCode = 1
   }
+}
+
+/** `termbus ask` on another seat, with this pane as the sender. */
+export async function remoteAsk(
+  reg: Registry,
+  machine: string,
+  target: string,
+  prompt: string,
+  o: {
+    timeout?: string
+    mailbox?: boolean
+    plain?: boolean
+    onPermission?: string
+    mode: DeliveryMode
+    selfLabel: string | undefined
+    kind: Sender['kind']
+    timeoutMs: number
+  },
+): Promise<RunResult> {
+  const flags = [
+    ...modeArgs(o.mode),
+    ...(o.timeout ? ['--timeout', o.timeout] : []),
+    ...(o.mailbox ? ['--mailbox'] : []),
+    ...(o.onPermission ? ['--on-permission', o.onPermission] : []),
+    ...(o.plain ? ['--plain'] : senderArgs(reg, o.selfLabel, o.kind)),
+  ]
+  // the ask's own budget, a --wait before it, and the network on top
+  const budget = o.timeoutMs * (o.mode === 'wait' ? 2 : 1) + 30_000
+  return explainOldRemote(machine, await runTermbus(remoteContext(reg), machine, forwardArgv('ask', flags, [target, prompt]), { timeoutMs: budget }))
 }

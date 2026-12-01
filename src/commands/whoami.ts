@@ -1,5 +1,6 @@
 import { detectBackend } from '../backends/detect.js'
 import { occupantForPane } from '../core/occupant.js'
+import { seatRegistry } from '../core/seats.js'
 
 export async function cmdWhoami(): Promise<void> {
   const backend = detectBackend()
@@ -10,5 +11,7 @@ export async function cmdWhoami(): Promise<void> {
     return
   }
   const occ = await occupantForPane(self)
-  console.log(JSON.stringify({ ...self, occupant: occ.kind, backend: backend.name }, null, 2))
+  const reg = seatRegistry()
+  const seat = reg ? { seat: reg.self.seat, seatName: reg.self.name, target: `${reg.self.name}:${self.label}` } : {}
+  console.log(JSON.stringify({ ...self, occupant: occ.kind, backend: backend.name, ...seat }, null, 2))
 }

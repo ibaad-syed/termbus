@@ -9,6 +9,10 @@ export default defineConfig({
       TERMBUS_AGENTS_FILE: '/nonexistent/termbus-tests/agents.json',
       TERMBUS_MARKS_FILE: '/nonexistent/termbus-tests/marks.json',
       TERMBUS_CONFIG_FILE: '/nonexistent/termbus-tests/config.json',
+      // a one-seat install unless a test points these at a tmp dir
+      TERMBUS_MACHINES_FILE: '/nonexistent/termbus-tests/machines.json',
+      TERMBUS_MEMORY_FILE: '/nonexistent/termbus-tests/memory.json',
+      TERMBUS_ORG_FILE: '/nonexistent/termbus-tests/org.json',
     },
   },
 })

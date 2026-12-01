@@ -4,6 +4,9 @@ import { TermbusError } from '../core/errors.js'
 import { occupantForPane } from '../core/occupant.js'
 import { applyOrgOp, loadOrg, updateOrg, type OrgOp } from '../core/org.js'
 import { resolveTarget } from '../core/resolve.js'
+import { splitSeatTarget } from '../core/machines.js'
+import { relay, runTermbus } from '../core/remote.js'
+import { explainOldRemote, forwardArgv, remoteContext, seatRegistry } from '../core/seats.js'
 
 const USAGE = `usage: termbus dept <command>
   list [--json]                       departments and their agents
@@ -38,6 +41,16 @@ export async function cmdDept(argv: string[]): Promise<void> {
     case 'add':
     case 'remove': {
       if (!name || rest.length === 0) throw new TermbusError(USAGE)
+      // departments belong to a seat: mini's panes join mini's department
+      const reg = seatRegistry()
+      const seats = rest.map((t) => splitSeatTarget(reg, t))
+      const machines = new Set(seats.map((x) => x.machine))
+      if (reg && [...machines].some((m) => m !== null)) {
+        if (machines.size > 1) throw new TermbusError('departments belong to one machine — add panes of each machine in its own command')
+        const machine = [...machines][0]!
+        relay(explainOldRemote(machine, await runTermbus(remoteContext(reg), machine, forwardArgv('dept', [], [sub, name, ...seats.map((x) => x.target)]))))
+        return
+      }
       const panes = await detectBackend().listPanes()
       op = { op: sub, department: name, paneIds: rest.map((t) => resolveTarget(panes, t).id) }
       break
