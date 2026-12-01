@@ -138,3 +138,20 @@ export function saveStore(path: string, store: SnapshotStore): void {
   writeFileSync(tmp, JSON.stringify(store, null, 1))
   renameSync(tmp, path)
 }
+
+/**
+ * Add a generation brought over from another seat (`restore --on`). It gets
+ * this store's next id and goes in before the generations of the terminal
+ * that is running now, so it never looks like "what was open before iTerm
+ * restarted" (no restart notification, no default restore picks it over the
+ * real previous run). Every existing generation is kept.
+ */
+export function importGeneration(store: SnapshotStore, gen: Generation, currentInstance: string | null): { store: SnapshotStore; id: number } {
+  const id = store.nextId
+  const imported: Generation = { ...gen, id }
+  const gens = [...store.generations]
+  let at = gens.length
+  while (currentInstance !== null && at > 0 && gens[at - 1].instance === currentInstance) at--
+  gens.splice(at, 0, imported)
+  return { store: { v: 1, nextId: id + 1, generations: gens }, id }
+}

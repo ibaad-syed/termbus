@@ -80,6 +80,7 @@ export async function cmdSnapshot(argv: string[]): Promise<void> {
       install: { type: 'boolean' },
       pin: { type: 'string' },
       uninstall: { type: 'boolean' },
+      import: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   })
@@ -90,6 +91,7 @@ export async function cmdSnapshot(argv: string[]): Promise<void> {
   const interval = values.interval ? Number(values.interval) : 15
   if (!Number.isFinite(interval) || interval < 2) throw new TermbusError('--interval must be a number of seconds ≥ 2')
 
+  if (values.import) return (await import('./move.js')).importSnapshotFromStdin()
   if (values.uninstall) {
     await uninstallLaunchAgent(LABEL)
     writeAutosaveState('off')

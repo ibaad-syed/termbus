@@ -25,7 +25,9 @@ const USAGE =
   '  --generation N  restore a specific snapshot from --list (or just `termbus restore N`);\n' +
   '                  a pinned snapshot can be named instead (`termbus snapshot --pin <name>`)\n' +
   '  --force         also open agents skipped as "possibly running" (an agent running here\n' +
-  '                  could not be identified); agents known to be running are still skipped'
+  '                  could not be identified); agents known to be running are still skipped\n' +
+  '  --on <machine>  reopen it on another Mac (transcripts, git branch and memory go along;\n' +
+  '                  --allow-dirty, --overwrite as for `termbus move`)'
 
 const when = (ms: number) => new Date(ms).toLocaleString()
 
@@ -97,6 +99,9 @@ export async function cmdRestore(argv: string[]): Promise<void> {
       list: { type: 'boolean' },
       force: { type: 'boolean' },
       generation: { type: 'string' },
+      on: { type: 'string' },
+      'allow-dirty': { type: 'boolean' },
+      overwrite: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   })
@@ -104,6 +109,7 @@ export async function cmdRestore(argv: string[]): Promise<void> {
     console.log(USAGE)
     return
   }
+  if (values.on) return (await import('./move.js')).restoreOn({ ...values, generation: values.generation ?? positionals[0] })
   const store = loadStore(snapshotFile())
   const instance = await terminalInstance()
   if (values.list) return printList(store.generations, instance)
