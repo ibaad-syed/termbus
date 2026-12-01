@@ -125,11 +125,27 @@ export async function cmdSnapshot(argv: string[]): Promise<void> {
     return
   }
   console.log(`snapshotting every ${interval}s → ${snapshotFile()} (Ctrl-C to stop)`)
+  let lastMemorySync = 0
   for (;;) {
     try {
       await takeSnapshot(true)
     } catch (err) {
       console.error(`${new Date().toISOString()} snapshot failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    // shared memory rides on this service: once a minute, only when
+    // `termbus memory share` turned it on (memory.json exists)
+    if (Date.now() - lastMemorySync >= 60_000) {
+      lastMemorySync = Date.now()
+      try {
+        const { runSync } = await import('./memory.js')
+        const r = await runSync()
+        for (const p of r ? [...r.folds, ...r.peers] : []) {
+          if (p.error) console.error(`memory sync ${p.pair}: ${p.error}`)
+          else if (p.actions.length) console.log(`memory sync ${p.pair}: ${p.actions.length} change(s)`)
+        }
+      } catch (err) {
+        console.error(`memory sync failed: ${err instanceof Error ? err.message : String(err)}`)
+      }
     }
     await defaultClock.sleep(interval * 1000)
   }
