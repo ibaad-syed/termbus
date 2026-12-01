@@ -1,3 +1,4 @@
+import { deriveSeatId, loadRegistry, type Registry } from '../core/machines.js'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -103,6 +104,20 @@ export function conductorRefusal(action: Pick<HqAction, 'kind' | 'origin'>): { s
 }
 
 type SyncSnapshot = WatchSnapshot & { occupant: string; agent: boolean; agentLabel: string | null; marked: boolean; screen?: string }
+
+/** The seat field of /api/bridge/sync. HQs that predate seats ignore it. */
+export function bridgeSeat(reg?: Registry | null): { id: string; name: string | null; user: string; host: string } {
+  if (reg === undefined) {
+    try {
+      reg = loadRegistry()
+    } catch {
+      reg = null // a broken machines.json must not stop the bridge
+    }
+  }
+  const id = reg?.self.seat ?? deriveSeatId()
+  const at = id.indexOf('@')
+  return { id, name: reg?.self.name ?? null, user: id.slice(0, at), host: id.slice(at + 1) }
+}
 
 async function api(base: string, secret: string, path: string, init?: RequestInit): Promise<Response> {
   return fetch(`${base}${path}`, {
@@ -623,6 +638,9 @@ export async function cmdBridge(argv: string[]): Promise<void> {
             events,
             org: { departments: org.departments.map((d) => ({ name: d.name, members: d.members })) },
             bridge: { version: BRIDGE_VERSION, capabilities: BRIDGE_CAPABILITIES },
+            // which user on which Mac: two bridges on one HQ secret (two Macs,
+            // or two users of one Mac) are told apart by seat.id
+            seat: bridgeSeat(),
           }),
         })
         if (!sync.ok) throw new Error(`sync ${sync.status}`)

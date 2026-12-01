@@ -55,6 +55,10 @@ export interface Generation {
   pinned?: string
   /** named tabs only; absent in snapshots taken before tab names were saved */
   tabs?: SavedTab[]
+  /** the seat (user@host) that took it; recorded once machines.json exists */
+  seat?: string
+  /** set on a generation brought over from another seat (`restore --on`) */
+  from?: { seat: string; generation: number }
 }
 
 export interface SnapshotStore {

@@ -109,3 +109,23 @@ describe('forwarded sender', () => {
     expect(emptyRegistry('a', 'u@h').machines).toEqual({})
   })
 })
+
+describe('bridge seat field', async () => {
+  const { bridgeSeat } = await import('../src/commands/bridge.js')
+  it('names the seat; without a registry, the derived id and no name', () => {
+    expect(bridgeSeat(reg)).toEqual({ id: 'ibrahim@ibrahims-macbook-pro', name: 'laptop', user: 'ibrahim', host: 'ibrahims-macbook-pro' })
+    const bare = bridgeSeat(null)
+    expect(bare.name).toBeNull()
+    expect(bare.id).toBe(`${bare.user}@${bare.host}`)
+  })
+})
+
+describe('snapshots record the seat only when given', async () => {
+  const { emptyStore, recordGeneration } = await import('../src/restore/store.js')
+  it('no seat key without a registry', () => {
+    const s = recordGeneration(emptyStore(), { instance: 'i', agents: [], now: 1 })
+    expect(Object.keys(s.generations[0])).not.toContain('seat')
+    const t = recordGeneration(emptyStore(), { instance: 'i', agents: [], now: 1, seat: 'a@b' })
+    expect(t.generations[0].seat).toBe('a@b')
+  })
+})

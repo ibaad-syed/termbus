@@ -10,6 +10,7 @@ import { planRestore } from '../restore/plan.js'
 import { loadStore, pickGeneration, recordGeneration, saveStore } from '../restore/store.js'
 import type { SnapshotStore } from '../restore/types.js'
 import type { LiveAgents } from '../restore/capture.js'
+import { loadRegistry } from '../core/machines.js'
 
 const execFileP = promisify(execFile)
 const LABEL = SNAPSHOT_LABEL
@@ -63,7 +64,10 @@ async function takeSnapshot(notifyRestart: boolean): Promise<number | null> {
     const n = agentsToRestore(store, instance, await liveAgents())
     if (n > 0) await notify(`${n} agent${n === 1 ? ' was' : 's were'} open before iTerm restarted. Run: termbus restore`)
   }
-  saveStore(path, recordGeneration(store, { instance, agents, layout, tabs, now: Date.now() }))
+  // the seat goes in only once this Mac has other seats: a one-seat install
+  // writes exactly what it always did
+  const seat = loadRegistry()?.self.seat
+  saveStore(path, recordGeneration(store, { instance, agents, layout, tabs, now: Date.now(), ...(seat ? { seat } : {}) }))
   return agents.length
 }
 

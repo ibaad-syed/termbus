@@ -23,7 +23,7 @@ function sameAgents(a: SavedAgent[], b: SavedAgent[]): boolean {
 /** Record the current state. Pure: returns a new store. */
 export function recordGeneration(
   store: SnapshotStore,
-  snap: { instance: string | null; agents: SavedAgent[]; layout?: SavedPane[]; tabs?: SavedTab[]; now: number },
+  snap: { instance: string | null; agents: SavedAgent[]; layout?: SavedPane[]; tabs?: SavedTab[]; now: number; seat?: string },
   max = DEFAULT_MAX_GENERATIONS,
 ): SnapshotStore {
   const last = store.generations[store.generations.length - 1]
@@ -39,6 +39,7 @@ export function recordGeneration(
           agents: snap.agents,
           ...(snap.layout ? { layout: snap.layout } : {}),
           ...(snap.tabs ? { tabs: snap.tabs } : {}),
+          ...(snap.seat ? { seat: snap.seat } : {}),
         },
       ],
     }
@@ -51,6 +52,7 @@ export function recordGeneration(
     agents: snap.agents,
     ...(snap.layout ? { layout: snap.layout } : {}),
     ...(snap.tabs ? { tabs: snap.tabs } : {}),
+    ...(snap.seat ? { seat: snap.seat } : {}),
   }
   return { v: 1, nextId: store.nextId + 1, generations: prune([...store.generations, gen], max) }
 }
