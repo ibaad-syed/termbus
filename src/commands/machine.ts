@@ -1,0 +1,245 @@
+import { readFileSync } from 'node:fs'
+import { connect } from 'node:net'
+import { homedir, hostname, userInfo } from 'node:os'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline/promises'
+import { fileURLToPath } from 'node:url'
+import { parseArgs } from 'node:util'
+import { isAgentKind } from '../core/agents.js'
+import { detectSenderKind } from '../core/envelope.js'
+import { TermbusError } from '../core/errors.js'
+import {
+  assertSeatName,
+  deriveSeatId,
+  loadRegistry,
+  machinesFile,
+  otherSeats,
+  updateRegistry,
+  type Registry,
+} from '../core/machines.js'
+import { controlDir, runTermbus, sshOptions } from '../core/remote.js'
+import { activeRunner, remoteContext } from '../core/seats.js'
+import { addMachine, type SetupDeps } from '../machine/setup.js'
+import { packageRoot } from './install-skill.js'
+
+const USAGE = `usage: termbus machine <command>
+  add <name> <ssh-target> [--self-name N] [--back <ssh-target>] [--from-local] [--no-tailscale] [--yes]
+                            connect another Mac (or another user on this one): keys, termbus there, both ways
+  list [--json]             your seats, online or offline
+  remove <name>             forget a seat (its key stays authorized; termbus says where)
+  name <name>               rename this seat
+Targets on another seat: <name>:<label> (mini:w1.t2.p1); groups: @all@mini, @api@mini, @all@*.`
+
+function version(): string {
+  return (JSON.parse(readFileSync(join(packageRoot(), 'package.json'), 'utf8')) as { version: string }).version
+}
+
+function cliBin(): [string, string] {
+  return [process.execPath, fileURLToPath(new URL('../cli.js', import.meta.url))]
+}
+
+/** This seat, as another seat asks for it (`seat --json`). */
+export function seatInfo(reg: Registry | null = loadRegistry()) {
+  const seat = reg?.self.seat ?? deriveSeatId()
+  return { seat, name: reg?.self.name ?? null, user: userInfo().username, home: homedir(), version: version(), bin: cliBin() }
+}
+
+export async function cmdSeat(argv: string[]): Promise<void> {
+  const info = seatInfo()
+  if (argv.includes('--json')) console.log(JSON.stringify(info))
+  else console.log(`${info.name ?? '(no name yet)'}  ${info.seat}  termbus ${info.version}`)
+}
+
+function probeSsh(): Promise<boolean> {
+  return new Promise((resolve) => {
+    const s = connect({ host: '127.0.0.1', port: 22, timeout: 1500 })
+    s.once('connect', () => (s.destroy(), resolve(true)))
+    s.once('timeout', () => (s.destroy(), resolve(false)))
+    s.once('error', () => resolve(false))
+  })
+}
+
+async function setupDeps(yes: boolean): Promise<SetupDeps> {
+  const kind = await detectSenderKind()
+  const interactive = !!process.stdin.isTTY && !!process.stdout.isTTY && !isAgentKind(kind)
+  const ask = async (q: string): Promise<string> => {
+    const rl = createInterface({ input: process.stdin, output: process.stdout })
+    try {
+      return await rl.question(q)
+    } finally {
+      rl.close()
+    }
+  }
+  return {
+    run: activeRunner(),
+    confirm: async (q) => {
+      if (yes) return true
+      if (!interactive) {
+        console.log(`${q} — skipped (no one to ask; pass --yes to agree)`)
+        return false
+      }
+      return /^y(es)?$/i.test((await ask(`${q} [y/N] `)).trim())
+    },
+    prompt: async (q, fallback) => (interactive ? (await ask(`${q} [${fallback}]: `)).trim() || fallback : fallback),
+    out: (l) => console.log(l),
+    interactive,
+    home: homedir(),
+    user: userInfo().username,
+    host: hostname(),
+    registryFile: machinesFile(),
+    version: version(),
+    bin: cliBin(),
+    packageRoot: packageRoot(),
+    probeSsh,
+  }
+}
+
+export async function cmdMachine(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: {
+      json: { type: 'boolean' },
+      yes: { type: 'boolean', short: 'y' },
+      'self-name': { type: 'string' },
+      back: { type: 'string' },
+      'from-local': { type: 'boolean' },
+      'no-tailscale': { type: 'boolean' },
+      // internal: `machine link`, sent by the seat that ran `machine add`
+      'peer-name': { type: 'string' },
+      'peer-ssh': { type: 'string' },
+      'peer-seat': { type: 'string' },
+      'peer-home': { type: 'string' },
+      'peer-bin': { type: 'string' },
+      help: { type: 'boolean', short: 'h' },
+    },
+    allowPositionals: true,
+  })
+  const [sub, a, b] = positionals
+  if (!sub || values.help || sub === 'help') {
+    console.log(USAGE)
+    return
+  }
+  switch (sub) {
+    case 'add': {
+      if (!a || !b) throw new TermbusError(USAGE)
+      const reg = await addMachine(await setupDeps(!!values.yes), a, b, {
+        selfName: values['self-name'],
+        back: values.back,
+        fromLocal: values['from-local'],
+        noTailscale: values['no-tailscale'],
+      })
+      console.log(`done — try: termbus list   (this Mac is "${reg.self.name}"; other seats: ${otherSeats(reg).join(', ')})`)
+      return
+    }
+    case 'list':
+    case 'ls':
+      return listMachines(!!values.json)
+    case 'remove':
+    case 'rm': {
+      if (!a) throw new TermbusError(USAGE)
+      const reg = loadRegistry()
+      const entry = reg?.machines[a]
+      if (!reg || !entry) throw new TermbusError(`no machine "${a}"`)
+      updateRegistry((r) => {
+        const machines = { ...r.machines }
+        delete machines[a]
+        return { ...r, machines }
+      })
+      await activeRunner()('ssh', [...sshOptions(controlDir()), '-O', 'exit', entry.ssh], { timeoutMs: 5000 })
+      console.log(`forgot ${a}. Its key, if you authorized it, stays in ~/.ssh/authorized_keys (the line ending "termbus ${entry.seat ?? a}"); on ${a}, run: termbus machine remove ${reg.self.name}`)
+      return
+    }
+    case 'name': {
+      if (!a) throw new TermbusError(USAGE)
+      assertSeatName(a)
+      const reg = updateRegistry((r) => ({ ...r, self: { ...r.self, name: a } }))
+      console.log(`this seat is now "${reg.self.name}" (${reg.self.seat}). Other seats still call it by the name they were given.`)
+      return
+    }
+    case 'link': {
+      // the other seat ran `machine add`: name ourselves (if not yet) and register it
+      const peer = values['peer-name'] ?? ''
+      assertSeatName(peer)
+      const ssh = values['peer-ssh'] ?? ''
+      const home = values['peer-home'] ?? ''
+      if (!ssh || !home.startsWith('/')) throw new TermbusError('machine link needs --peer-ssh and --peer-home')
+      const bin = values['peer-bin']?.split(',')
+      // a seat that already has a name keeps it (and says so); a new one takes the name it was given
+      const fresh = loadRegistry() === null
+      const askedName = values['self-name']
+      if (askedName) assertSeatName(askedName)
+      const reg = updateRegistry((r) => {
+        return {
+          v: 1,
+          self: { name: fresh && askedName ? askedName : r.self.name, seat: r.self.seat },
+          machines: {
+            ...r.machines,
+            [peer]: {
+              ...r.machines[peer],
+              ssh,
+              home,
+              ...(values['peer-seat'] ? { seat: values['peer-seat'] } : {}),
+              ...(bin?.length === 2 && bin.every((x) => x.startsWith('/')) ? { bin } : {}),
+              addedAt: Date.now(),
+            },
+          },
+        }
+      })
+      console.log(JSON.stringify({ self: reg.self }))
+      return
+    }
+    case 'ping': {
+      // can this seat reach <a>? (the way back, checked by `machine add`)
+      const reg = loadRegistry()
+      if (!reg || !a || !reg.machines[a]) {
+        console.log(JSON.stringify({ ok: false, error: `${a ?? '?'} is not registered here` }))
+        return
+      }
+      try {
+        const r = await runTermbus(remoteContext(reg), a, ['seat', '--json'], { timeoutMs: 15_000 })
+        if (r.code !== 0) throw new Error(r.stderr.trim().split('\n')[0] || `exit ${r.code}`)
+        const info = JSON.parse(r.stdout) as { seat: string; version: string }
+        console.log(JSON.stringify({ ok: true, seat: info.seat, version: info.version }))
+      } catch (e) {
+        console.log(JSON.stringify({ ok: false, error: e instanceof Error ? e.message.split('\n')[0] : String(e) }))
+      }
+      return
+    }
+    default:
+      throw new TermbusError(`unknown machine command "${sub}"\n${USAGE}`)
+  }
+}
+
+async function listMachines(json: boolean): Promise<void> {
+  const reg = loadRegistry()
+  if (!reg) {
+    if (json) console.log('[]')
+    else console.log('just this Mac — connect another with `termbus machine add <name> <ssh-target>`')
+    return
+  }
+  const ctx = remoteContext(reg)
+  const rows = await Promise.all(
+    otherSeats(reg).map(async (name) => {
+      const m = reg.machines[name]
+      try {
+        const r = await runTermbus(ctx, name, ['seat', '--json'], { timeoutMs: 8000 })
+        if (r.code !== 0) return { name, ssh: m.ssh, seat: m.seat ?? null, status: 'error', detail: r.stderr.trim().split('\n')[0] ?? '' }
+        const info = JSON.parse(r.stdout) as { seat: string; version: string }
+        return { name, ssh: m.ssh, seat: info.seat, status: 'online', version: info.version }
+      } catch (e) {
+        return { name, ssh: m.ssh, seat: m.seat ?? null, status: 'offline', detail: e instanceof Error ? e.message.split('\n')[0] : String(e) }
+      }
+    }),
+  )
+  const self = { name: reg.self.name, ssh: '(this Mac)', seat: reg.self.seat, status: 'here', version: version() }
+  if (json) {
+    console.log(JSON.stringify([self, ...rows], null, 2))
+    return
+  }
+  const w = Math.max(6, ...[self, ...rows].map((r) => r.name.length))
+  console.log(`${'NAME'.padEnd(w)} STATUS   VERSION  SEAT                               SSH`)
+  for (const r of [self, ...rows]) {
+    const v = 'version' in r && r.version ? r.version : '-'
+    console.log(`${r.name.padEnd(w)} ${r.status.padEnd(8)} ${String(v).padEnd(8)} ${String(r.seat ?? '?').padEnd(34)} ${r.ssh}`)
+  }
+}

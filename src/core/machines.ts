@@ -23,6 +23,8 @@ export interface MachineEntry {
   bin?: string[]
   /** the remote termbus version when last seen */
   version?: string
+  /** the name that seat calls itself, when it differs from ours for it */
+  selfName?: string
   addedAt?: number
 }
 
@@ -94,6 +96,7 @@ export function loadRegistry(path = machinesFile()): Registry | null {
           ...(typeof m.seat === 'string' ? { seat: m.seat } : {}),
           ...(Array.isArray(m.bin) && m.bin.length === 2 && m.bin.every((x) => typeof x === 'string') ? { bin: m.bin } : {}),
           ...(typeof m.version === 'string' ? { version: m.version } : {}),
+          ...(typeof m.selfName === 'string' && validSeatName(m.selfName) ? { selfName: m.selfName } : {}),
           ...(typeof m.addedAt === 'number' ? { addedAt: m.addedAt } : {}),
         }
       }
@@ -137,6 +140,8 @@ export function findSeat(reg: Registry, nameOrSeat: string): string | null {
   const k = nameOrSeat.toLowerCase()
   if (reg.machines[k]) return k
   for (const [name, m] of Object.entries(reg.machines)) if (m.seat?.toLowerCase() === k) return name
+  // the name a seat gives itself (what its envelopes say: from=server:w1.t1.p1)
+  for (const [name, m] of Object.entries(reg.machines)) if (m.selfName === k) return name
   return null
 }
 

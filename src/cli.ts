@@ -64,6 +64,11 @@ async function main(): Promise<void> {
       return (await import('./commands/mark.js')).cmdMark(rest)
     case 'unmark':
       return (await import('./commands/mark.js')).cmdUnmark(rest)
+    case 'machine':
+    case 'machines':
+      return (await import('./commands/machine.js')).cmdMachine(rest)
+    case 'seat':
+      return (await import('./commands/machine.js')).cmdSeat(rest)
     case 'move':
       return (await import('./commands/move.js')).cmdMove(rest)
     case 'open-agent':
