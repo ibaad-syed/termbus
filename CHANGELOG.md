@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.5 — 2026-12-02
 
 - **Long messages to Claude and Codex arrive whole.** A message of about 1,000 characters or more lost its start: iTerm wrote it to the pane in pieces, and Claude Code kept only the last piece (seen with `send`, `--queue`, idle or busy). termbus now sends text to Claude and Codex as one bracketed paste, so the whole message arrives. Applies to `send`, `ask`, `broadcast`, `watch --push` and HQ messages. Short `--plain` payloads (slash commands) are still typed as they are. A custom agent in `~/.termbus/agents.json` can opt in with `"bracketedPaste": true`.
 - **A moved session keeps its folder trust.** If the folder was trusted on the source Mac — Claude Code's "Is this a project you trust?" accepted for it or a parent (`~/.claude.json`), or Codex's `trust_level = "trusted"` (`~/.codex/config.toml`) — `move` and `restore --on` mark the session's folder trusted on the other Mac before it opens, so it no longer stops at that question. Only that folder, only when the source trusted it; the files are edited atomically and nothing else in them changes (Codex: a one-table edit). `--dry-run` says "carries folder trust" or "folder not trusted on <Mac>: Claude will ask".
