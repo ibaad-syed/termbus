@@ -218,6 +218,8 @@ export interface GitPlan {
   dirty: boolean
   /** set when `top` is a linked worktree: the repo's main checkout */
   mainTop: string | null
+  /** the commit the agent's checkout is at (what the target must reach) */
+  sha: string
 }
 
 /** The repo at `cwd` on this seat, or null when it is not one. */
@@ -227,6 +229,7 @@ export async function localGit(run: Runner, cwd: string): Promise<GitPlan | null
   const branch = await run('git', ['-C', cwd, 'rev-parse', '--abbrev-ref', 'HEAD'], { timeoutMs: 10_000 })
   const remote = await run('git', ['-C', cwd, 'remote', 'get-url', 'origin'], { timeoutMs: 10_000 })
   const status = await run('git', ['-C', cwd, 'status', '--porcelain'], { timeoutMs: 30_000 })
+  const head = await run('git', ['-C', cwd, 'rev-parse', 'HEAD'], { timeoutMs: 10_000 })
   // a linked worktree has its own git dir inside the main checkout's common one
   const dirs = await run('git', ['-C', cwd, 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'], { timeoutMs: 10_000 })
   const [gitDir, commonDir] = dirs.code === 0 ? dirs.stdout.trim().split('\n').map((l) => l.trim()) : []
@@ -237,6 +240,7 @@ export async function localGit(run: Runner, cwd: string): Promise<GitPlan | null
     remote: remote.code === 0 ? remote.stdout.trim() : '',
     dirty: status.stdout.trim().length > 0,
     mainTop,
+    sha: head.code === 0 ? head.stdout.trim() : '',
   }
 }
 
@@ -252,14 +256,49 @@ export function parseWorktreeList(out: string): Array<{ path: string; branch: st
     .filter((x): x is { path: string; branch: string | null } => x !== null)
 }
 
+/**
+ * Does the target already have the source's commit? `contains`: its HEAD has
+ * it (nothing to do); `present`: the object is there (fast-forward, no
+ * network); `missing`: only a fetch can bring it — and a fetch over a
+ * non-interactive SSH session may have no credentials.
+ */
+export type CommitState = 'contains' | 'present' | 'missing'
+
+/**
+ * Remote git never prompts: no username/password question (https) and no
+ * passphrase (ssh remotes) with nobody to answer — it fails at once instead.
+ */
+export const GIT_ENV = 'export GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes"; '
+
+const AUTH_FAILURE = /could not read Username|could not read Password|Authentication failed|Permission denied \(publickey|terminal prompts disabled|Host key verification failed|HTTP Basic: Access denied/i
+
+export function gitAuthError(machine: string, stderr: string): TermbusError | null {
+  if (!AUTH_FAILURE.test(stderr)) return null
+  return new TermbusError(
+    `git on ${machine} can't authenticate over SSH (${stderr.trim().split('\n').filter(Boolean).slice(-1)[0] ?? ''}). ` +
+      'On that Mac run `gh auth setup-git` (https) or use an SSH remote, then retry.',
+  )
+}
+
+async function commitState(ops: SeatOps, dir: string, sha: string): Promise<CommitState> {
+  if (!sha) return 'missing'
+  const q = shellQuote(dir)
+  const r = await onSeat(
+    ops,
+    `if git -C ${q} cat-file -e ${shellQuote(`${sha}^{commit}`)} 2>/dev/null; then if git -C ${q} merge-base --is-ancestor ${shellQuote(sha)} HEAD 2>/dev/null; then echo CONTAINS; else echo PRESENT; fi; else echo MISSING; fi`,
+  )
+  const out = r.stdout.trim()
+  return out === 'CONTAINS' ? 'contains' : out === 'PRESENT' ? 'present' : 'missing'
+}
+
 /** What bringing the branch over will do on the target; worked out with read-only probes. */
 export type BranchPlan =
   /** the mapped folder is already a checkout: refuse if dirty, fetch, check out, fast-forward (as always) */
-  | { kind: 'existing'; dst: string }
+  | { kind: 'existing'; dst: string; onBranch: boolean; commit: CommitState }
   /** a worktree on the target already has the branch: use that folder */
-  | { kind: 'other-worktree'; dst: string; main: string; note?: string }
+  | { kind: 'other-worktree'; dst: string; main: string; note?: string; commit: CommitState }
   /** add a worktree from the target's main checkout */
-  | { kind: 'worktree-add'; dst: string; main: string; localBranch: boolean; note?: string }
+  | { kind: 'worktree-add'; dst: string; main: string; localBranch: boolean; note?: string; commit: CommitState }
   /** the target has no copy of the repo: clone it */
   | { kind: 'clone'; dst: string }
 
@@ -291,13 +330,14 @@ export function worktreeFolder(main: string, branch: string): string {
 }
 
 /** The worktree that has the branch, or a new one from `main` at `dst`. */
-async function worktreePlan(ops: SeatOps, branch: string, main: string, dst: string, note?: string): Promise<BranchPlan> {
+async function worktreePlan(ops: SeatOps, branch: string, main: string, dst: string, sha: string, note?: string): Promise<BranchPlan> {
   const q = shellQuote(main)
   const list = await onSeat(ops, `git -C ${q} worktree list --porcelain`)
   const holder = parseWorktreeList(list.stdout).find((w) => w.branch === branch)
-  if (holder) return { kind: 'other-worktree', dst: holder.path, main, ...(note ? { note } : {}) }
+  if (holder) return { kind: 'other-worktree', dst: holder.path, main, ...(note ? { note } : {}), commit: await commitState(ops, holder.path, sha) }
   const local = await onSeat(ops, `git -C ${q} show-ref --verify --quiet ${shellQuote(`refs/heads/${branch}`)} && echo yes || echo no`)
-  return { kind: 'worktree-add', dst, main, localBranch: local.stdout.trim() === 'yes', ...(note ? { note } : {}) }
+  const c = await commitState(ops, main, sha)
+  return { kind: 'worktree-add', dst, main, localBranch: local.stdout.trim() === 'yes', ...(note ? { note } : {}), commit: c === 'contains' ? 'present' : c }
 }
 
 /**
@@ -310,14 +350,19 @@ export async function planBranch(ops: SeatOps, git: GitPlan, dstTop: string, hom
   const here = await probeCheckout(ops, dstTop)
   if (here.state === 'notgit') throw new TermbusError(`${dstTop} exists on ${ops.machine} but is not a git checkout — move it aside first`)
   if (here.state === 'git') {
-    if (here.branch === git.branch || (here.linkedMain !== null && !here.dirty)) return { kind: 'existing', dst: dstTop }
+    if (here.branch === git.branch || (here.linkedMain !== null && !here.dirty)) {
+      const onBranch = here.branch === git.branch
+      const c = await commitState(ops, dstTop, git.sha)
+      // on another branch, "contains" says nothing about the branch itself: it still needs a checkout
+      return { kind: 'existing', dst: dstTop, onBranch, commit: !onBranch && c === 'contains' ? 'present' : c }
+    }
     const note = `${ops.machine}'s ${basename(here.top)} is on ${here.branch || 'a detached HEAD'}${here.dirty ? ' with uncommitted changes' : ''}, so it is left alone`
-    return worktreePlan(ops, git.branch, here.main, worktreeFolder(here.main, git.branch), note)
+    return worktreePlan(ops, git.branch, here.main, worktreeFolder(here.main, git.branch), git.sha, note)
   }
   if (git.mainTop) {
     const main = mapPath(git.mainTop, home, ops.reg.machines[ops.machine].home)
     const m = await probeCheckout(ops, main)
-    if (m.state === 'git') return worktreePlan(ops, git.branch, m.main, dstTop)
+    if (m.state === 'git') return worktreePlan(ops, git.branch, m.main, dstTop, git.sha)
   }
   return { kind: 'clone', dst: dstTop }
 }
@@ -325,16 +370,33 @@ export async function planBranch(ops: SeatOps, git: GitPlan, dstTop: string, hom
 /** One line for `--dry-run` and the report. */
 export function describeBranchPlan(p: BranchPlan, branch: string, machine: string): string {
   const lead = 'note' in p && p.note ? `${p.note}; ` : ''
+  const how = (c: CommitState) => (c === 'present' ? ' (the commit is already there: no fetch)' : c === 'missing' ? ' (after a fetch there)' : '')
   switch (p.kind) {
     case 'existing':
-      return `check out ${branch} in ${p.dst} on ${machine} (fast-forward; refused if it has uncommitted changes)`
+      if (p.onBranch && p.commit === 'contains') return `${p.dst} on ${machine} is already on ${branch} and up to date — nothing to fetch or check out`
+      return `${p.onBranch ? 'fast-forward' : 'check out'} ${branch} in ${p.dst} on ${machine}${how(p.commit)} (refused if it has uncommitted changes)`
     case 'other-worktree':
-      return `${lead}${branch} is already checked out in ${p.dst} on ${machine} — use that folder (fast-forward if it has no uncommitted changes)`
+      if (p.commit === 'contains') return `${lead}${branch} is already checked out and up to date in ${p.dst} on ${machine} — use that folder`
+      return `${lead}${branch} is already checked out in ${p.dst} on ${machine} — use that folder, fast-forward it if it has no uncommitted changes${how(p.commit)}`
     case 'worktree-add':
-      return `${lead}add worktree ${p.dst} for ${branch} from ${p.main} on ${machine}${p.localBranch ? '' : ` (new branch tracking origin/${branch})`}`
+      return `${lead}add worktree ${p.dst} for ${branch} from ${p.main} on ${machine}${p.localBranch ? '' : ' (new branch)'}${how(p.commit)}`
     case 'clone':
       return `clone the repo into ${p.dst} on ${machine} (no copy of it there yet) and check out ${branch}`
   }
+}
+
+/** For --dry-run: when the plan needs the network there, can git on that Mac reach origin non-interactively? */
+export async function remoteGitAuthWarning(ops: SeatOps, p: BranchPlan, git: GitPlan): Promise<string | null> {
+  const needs = p.kind === 'clone' || p.commit === 'missing'
+  if (!needs) return null
+  const where = p.kind === 'clone' ? null : p.kind === 'worktree-add' || p.kind === 'other-worktree' ? p.main : p.dst
+  const cmd = where
+    ? `${GIT_ENV}git -C ${shellQuote(where)} ls-remote --heads origin ${shellQuote(git.branch)}`
+    : `${GIT_ENV}git ls-remote --heads ${shellQuote(git.remote)} ${shellQuote(git.branch)}`
+  const r = await onSeat(ops, cmd, 60_000)
+  if (r.code === 0) return null
+  const e = gitAuthError(ops.machine, r.stderr)
+  return e ? `warning: ${e.message}` : `warning: git on ${ops.machine} could not reach origin: ${lastLine(r.stderr)}`
 }
 
 /** Branches that are never pushed by `move`: they are shared, so work goes on a feature branch. */
@@ -404,40 +466,59 @@ export async function syncBranch(
   } else log.push(decision.line)
   const q = shellQuote
   const b = q(git.branch)
+  const sha = q(git.sha)
   const plan = await planBranch(ops, git, dstTop, o.home)
-  const fail = (what: string, r: { stderr: string }) => {
-    throw new TermbusError(`${what} on ${ops.machine} failed: ${lastLine(r.stderr)}`)
+  const fail = (what: string, r: { stderr: string }): never => {
+    throw gitAuthError(ops.machine, r.stderr) ?? new TermbusError(`${what} on ${ops.machine} failed: ${lastLine(r.stderr)}`)
   }
+  /** fetch only when the commit is not there; no prompts; an auth failure says how to fix it */
+  const fetchIfMissing = async (dir: string, c: CommitState) => {
+    if (c !== 'missing') return false
+    const f = await onSeat(ops, `${GIT_ENV}git -C ${q(dir)} fetch origin ${b}`, 5 * 60_000)
+    if (f.code !== 0) fail(`git fetch of ${git.branch}`, f)
+    return true
+  }
+  // after a fetch, the branch can track origin; without one, no network was needed
+  const track = (dir: string) => `(git -C ${q(dir)} branch --set-upstream-to=origin/${b} ${b} >/dev/null 2>&1 || true)`
   switch (plan.kind) {
     case 'clone': {
-      const clone = await onSeat(ops, `mkdir -p ${q(dirname(dstTop))} && git clone ${q(git.remote)} ${q(dstTop)}`, 10 * 60_000)
+      const clone = await onSeat(ops, `${GIT_ENV}mkdir -p ${q(dirname(dstTop))} && git clone ${q(git.remote)} ${q(dstTop)}`, 10 * 60_000)
       if (clone.code !== 0) fail('git clone', clone)
       log.push(`cloned ${git.remote} into ${dstTop} on ${ops.machine}`)
-    }
-    // falls through: check the branch out in the fresh clone
-    case 'existing': {
-      if (plan.kind === 'existing') {
-        const st = await onSeat(ops, `git -C ${q(dstTop)} status --porcelain`)
-        if (st.stdout.trim()) throw new TermbusError(`${dstTop} on ${ops.machine} has uncommitted changes — commit or stash them there first`)
-      }
-      const co = await onSeat(
-        ops,
-        `cd ${q(dstTop)} && git fetch origin ${b} && (git checkout ${b} 2>/dev/null || git checkout -b ${b} --track origin/${b}) && git merge --ff-only origin/${b}`,
-        5 * 60_000,
-      )
+      const co = await onSeat(ops, `${GIT_ENV}cd ${q(dstTop)} && git checkout ${b} && git merge --ff-only ${sha}`, 5 * 60_000)
       if (co.code !== 0) fail(`checking out ${git.branch}`, co)
       log.push(`checked out ${git.branch} in ${dstTop} on ${ops.machine}`)
       return { log, dst: dstTop }
     }
+    case 'existing': {
+      if (plan.onBranch && plan.commit === 'contains') {
+        log.push(`${git.branch} in ${dstTop} on ${ops.machine} is already up to date`)
+        return { log, dst: dstTop }
+      }
+      const st = await onSeat(ops, `git -C ${q(dstTop)} status --porcelain`)
+      if (st.stdout.trim()) throw new TermbusError(`${dstTop} on ${ops.machine} has uncommitted changes — commit or stash them there first`)
+      const fetched = await fetchIfMissing(dstTop, plan.commit)
+      const co = await onSeat(
+        ops,
+        `${GIT_ENV}cd ${q(dstTop)} && (git checkout ${b} 2>/dev/null || git checkout -b ${b} ${sha}) && git merge --ff-only ${sha}${fetched ? ` && ${track(dstTop)}` : ''}`,
+        5 * 60_000,
+      )
+      if (co.code !== 0) fail(`checking out ${git.branch}`, co)
+      log.push(`${plan.onBranch ? 'fast-forwarded' : 'checked out'} ${git.branch} in ${dstTop} on ${ops.machine}${fetched ? '' : ' (no fetch needed)'}`)
+      return { log, dst: dstTop }
+    }
     case 'other-worktree': {
       if (plan.note) log.push(plan.note)
-      const f = await onSeat(ops, `git -C ${q(plan.main)} fetch origin ${b}`, 5 * 60_000)
-      if (f.code !== 0) fail(`git fetch of ${git.branch}`, f)
+      if (plan.commit === 'contains') {
+        log.push(`${git.branch} is already checked out and up to date in ${plan.dst} on ${ops.machine} — using that folder`)
+        return { log, dst: plan.dst }
+      }
+      await fetchIfMissing(plan.main, plan.commit)
       const st = await onSeat(ops, `git -C ${q(plan.dst)} status --porcelain`)
       if (st.stdout.trim()) {
         log.push(`${git.branch} is already checked out in ${plan.dst} on ${ops.machine} — using that folder; it has uncommitted changes, so it was NOT fast-forwarded`)
       } else {
-        const ff = await onSeat(ops, `git -C ${q(plan.dst)} merge --ff-only origin/${b}`, 5 * 60_000)
+        const ff = await onSeat(ops, `${GIT_ENV}git -C ${q(plan.dst)} merge --ff-only ${sha}`, 5 * 60_000)
         if (ff.code !== 0) fail(`fast-forwarding ${plan.dst}`, ff)
         log.push(`${git.branch} is already checked out in ${plan.dst} on ${ops.machine} — using that folder (fast-forwarded)`)
       }
@@ -445,10 +526,11 @@ export async function syncBranch(
     }
     case 'worktree-add': {
       if (plan.note) log.push(plan.note)
+      const fetched = await fetchIfMissing(plan.main, plan.commit)
       const add = plan.localBranch
-        ? `git worktree add ${q(plan.dst)} ${b} && git -C ${q(plan.dst)} merge --ff-only origin/${b}`
-        : `git worktree add --track -b ${b} ${q(plan.dst)} origin/${b}`
-      const r = await onSeat(ops, `cd ${q(plan.main)} && git fetch origin ${b} && mkdir -p ${q(dirname(plan.dst))} && ${add}`, 5 * 60_000)
+        ? `git worktree add ${q(plan.dst)} ${b} && git -C ${q(plan.dst)} merge --ff-only ${sha}`
+        : `git worktree add -b ${b} ${q(plan.dst)} ${sha}${fetched ? ` && ${track(plan.dst)}` : ''}`
+      const r = await onSeat(ops, `${GIT_ENV}cd ${q(plan.main)} && mkdir -p ${q(dirname(plan.dst))} && ${add}`, 5 * 60_000)
       if (r.code !== 0) fail(`git worktree add for ${git.branch}`, r)
       log.push(`added worktree ${plan.dst} for ${git.branch} from ${plan.main} on ${ops.machine}`)
       return { log, dst: plan.dst }

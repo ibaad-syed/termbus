@@ -11,6 +11,7 @@ import {
   localGit,
   planBranch,
   pushDecision,
+  remoteGitAuthWarning,
   mapPath,
   sendProjectMemory,
   sendTranscript,
@@ -95,6 +96,8 @@ export async function carryAgents(
               const push = await pushDecision(ctx.run, git)
               const plan = await planBranch(ops, git, dstTop, ctx.home)
               ctx.log(`  git: ${push.line}, then ${describeBranchPlan(plan, git.branch, ctx.machine)}`)
+              const warn = await remoteGitAuthWarning(ops, plan, git)
+              if (warn) ctx.log(`  ${warn}`)
               state = { ok: true, dst: plan.dst }
             } else {
               const r = await syncBranch(ops, ctx.run, git, dstTop, { allowDirty: ctx.allowDirty, home: ctx.home })
