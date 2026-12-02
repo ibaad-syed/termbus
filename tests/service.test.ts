@@ -157,7 +157,8 @@ describe('when the service is not there', () => {
   })
 })
 
-describe('which backend a command uses', () => {
+// detectBackend supports iTerm2 on macOS only (it refuses other platforms)
+describe.skipIf(process.platform !== 'darwin')('which backend a command uses (macOS only: iTerm2 backend)', () => {
   it('over SSH (or forwarded by another seat): the service; locally: osascript as before', () => {
     expect(detectBackend({}).name).toBe('applescript')
     expect(detectBackend({ SSH_CONNECTION: '' }).name).toBe('applescript')
