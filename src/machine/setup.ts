@@ -15,6 +15,18 @@ import {
 } from '../core/machines.js'
 import { controlDir, runTermbus, sshOptions, type RunResult, type Runner } from '../core/remote.js'
 import { shellQuote } from '../restore/resume-command.js'
+import { ALLOW_HOWTO, describeAutomation, type AutomationResult } from './automation.js'
+
+/** How long `machine add` waits for a person to click Allow on macOS's Automation prompt. */
+export const AUTOMATION_WAIT_S = 90
+
+function parseAutomation(r: RunResult): AutomationResult {
+  try {
+    return JSON.parse(r.stdout) as AutomationResult
+  } catch {
+    return { status: 'error', detail: r.stderr.trim().split('\n')[0] || `exit ${r.code}` }
+  }
+}
 
 /**
  * `termbus machine add`: everything needed so two seats can reach each
@@ -113,7 +125,26 @@ export function parseFacts(stdout: string): RemoteFacts {
 }
 
 function sshArgs(deps: SetupDeps, target: string, command: string): string[] {
-  return [...sshOptions(controlDir(deps.home)), target, command]
+  // setup is the one place a never-seen host key is accepted (a changed one never is)
+  return [...sshOptions(controlDir(deps.home), { acceptNew: true }), target, command]
+}
+
+/**
+ * When ssh just saved a host key ("Permanently added 'host' (ED25519) to the
+ * list of known hosts"), its fingerprint, to show the person: `host ED25519 SHA256:…`.
+ */
+export async function hostKeyFingerprint(run: Runner, stderr: string): Promise<string | null> {
+  const m = stderr.match(/Permanently added '([^']+)' \(([^)]+)\)/)
+  if (!m) return null
+  const host = m[1].split(',')[0]
+  const r = await run('ssh-keygen', ['-l', '-F', host], { timeoutMs: 5000 })
+  const fp = r.stdout.match(/SHA256:\S+/)?.[0]
+  return `${host} ${m[2]}${fp ? ` ${fp}` : ''}`
+}
+
+/** `user@host` / `host` / `[host]:port` → what `ssh-keygen -R` takes. */
+export function knownHostsName(target: string): string {
+  return target.replace(/^[^@]*@/, '')
 }
 
 async function ssh(deps: SetupDeps, target: string, command: string, timeoutMs = 30_000): Promise<RunResult> {
@@ -122,7 +153,19 @@ async function ssh(deps: SetupDeps, target: string, command: string, timeoutMs =
 }
 
 /** Why a key login failed, in words a person can act on. */
-export function explainSshFailure(target: string, stderr: string): { kind: 'auth' | 'refused' | 'unreachable' | 'other'; message: string } {
+export function explainSshFailure(
+  target: string,
+  stderr: string,
+): { kind: 'hostkey' | 'auth' | 'refused' | 'unreachable' | 'other'; message: string } {
+  if (/IDENTIFICATION HAS CHANGED|Host key verification failed/i.test(stderr)) {
+    return {
+      kind: 'hostkey',
+      message:
+        `${target}'s SSH host key is NOT the one this Mac saved before. Either that Mac was reinstalled (or its SSH keys reset), ` +
+        `or someone is intercepting the connection. termbus will not accept a changed key. If you are sure it is the same Mac, ` +
+        `remove the old key with \`ssh-keygen -R ${knownHostsName(target)}\` and run this again`,
+    }
+  }
   if (/Permission denied|publickey|Too many authentication failures/i.test(stderr)) {
     return { kind: 'auth', message: `this Mac's key is not yet authorized on ${target}` }
   }
@@ -217,6 +260,8 @@ export async function addMachine(deps: SetupDeps, name: string, target: string, 
     if (probe.code !== 0) throw new TermbusError(explainSshFailure(target, probe.stderr).message)
   }
   deps.out(`key login to ${target}: ok`)
+  const fp = await hostKeyFingerprint(deps.run, probe.stderr)
+  if (fp) deps.out(`first contact: accepted ${target}'s host key ${fp} (on that Mac, \`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub\` shows the same if in doubt)`)
 
   // 5. what is on the other side; install or update termbus there
   let facts = parseFacts((await ssh(deps, target, factsScript())).stdout)
@@ -303,14 +348,34 @@ export async function addMachine(deps: SetupDeps, name: string, target: string, 
     deps.out(`${name} knows this Mac as ${selfName} (${back})`)
   }
 
-  // 7. both directions
+  // 7. iTerm2 on the other Mac: macOS asks once, on its screen, before SSH may drive it
+  deps.out(`On ${name}'s screen, click Allow on "sshd-keygen-wrapper wants to control iTerm2" (once). If it was dismissed: ${ALLOW_HOWTO}. Waiting up to ${AUTOMATION_WAIT_S}s…`)
+  const auto = await runTermbus(ctx, name, ['machine', 'automation', '--json', '--wait', String(AUTOMATION_WAIT_S)], {
+    timeoutMs: (AUTOMATION_WAIT_S + 15) * 1000,
+  }).catch((e: unknown) => ({ code: 1, stdout: '', stderr: e instanceof Error ? e.message : String(e) }))
+  deps.out(describeAutomation(name, parseAutomation(auto)))
+
+  // 8. both directions (the way back accepts this Mac's host key on first contact)
   deps.out(`check ${selfName} → ${name}: ok`)
-  const ping = await runTermbus(ctx, name, ['machine', 'ping', selfName, '--json'], { timeoutMs: 30_000 })
+  if (sshHere) {
+    deps.out(`On THIS Mac's screen, click Allow on "sshd-keygen-wrapper wants to control iTerm2" if macOS asks (it is ${name} reaching back). Waiting up to ${AUTOMATION_WAIT_S}s…`)
+  }
+  const ping = await runTermbus(
+    ctx,
+    name,
+    ['machine', 'ping', selfName, '--json', '--accept-new', ...(sshHere ? ['--automation-wait', String(AUTOMATION_WAIT_S)] : [])],
+    { timeoutMs: (sshHere ? AUTOMATION_WAIT_S + 60 : 40) * 1000 },
+  ).catch((e: unknown) => ({ code: 1, stdout: '', stderr: e instanceof Error ? e.message : String(e) }))
   let backOk = false
   try {
-    const j = JSON.parse(ping.stdout) as { ok: boolean; error?: string }
+    const j = JSON.parse(ping.stdout) as { ok: boolean; error?: string; hostKey?: string; automation?: AutomationResult }
     backOk = j.ok
-    deps.out(`check ${name} → ${selfName}: ${j.ok ? 'ok' : `FAILED — ${j.error}`}`)
+    if (j.hostKey) deps.out(`${name} accepted this Mac's host key on first contact: ${j.hostKey}`)
+    const err = j.error && /Host key verification failed|IDENTIFICATION HAS CHANGED/.test(j.error)
+      ? `${j.error} — ${name} has a DIFFERENT host key saved for this Mac (reinstalled Mac, or someone in between?). If you are sure, on ${name} run \`ssh-keygen -R ${knownHostsName(back)}\`, then this again`
+      : j.error
+    deps.out(`check ${name} → ${selfName}: ${j.ok ? 'ok' : `FAILED — ${err}`}`)
+    if (j.automation) deps.out(describeAutomation(selfName, j.automation))
   } catch {
     deps.out(`check ${name} → ${selfName}: FAILED — ${ping.stderr.trim().split('\n')[0] || `exit ${ping.code}`}`)
   }

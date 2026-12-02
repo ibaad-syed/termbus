@@ -337,13 +337,32 @@ async function osascriptRetrying(script: string, args: string[], attempts = 3, r
   }
 }
 
+/**
+ * Set by another Mac running termbus here over SSH: osascript can sit for
+ * minutes behind macOS's one-time Automation prompt, so each call gets a
+ * deadline and is killed at it (never piling up). Unset locally: no change.
+ */
+export function osaTimeoutMs(env: Record<string, string | undefined> = process.env): number | undefined {
+  const n = Number(env.TERMBUS_OSA_TIMEOUT_MS)
+  return Number.isFinite(n) && n > 0 ? n : undefined
+}
+
+export const AUTOMATION_WAIT_MESSAGE = (ms: number) =>
+  `iTerm2 did not answer within ${Math.round(ms / 1000)}s — macOS is probably asking on this Mac's screen whether "sshd-keygen-wrapper" may control iTerm2: click Allow (once). ` +
+  'If it was dismissed: System Settings → Privacy & Security → Automation → sshd-keygen-wrapper → iTerm2.'
+
 async function osascript(script: string, args: string[]): Promise<string> {
+  const timeout = osaTimeoutMs()
   try {
     const { stdout } = await execFileP('osascript', ['-e', script, ...args], {
       maxBuffer: 10 * 1024 * 1024,
+      ...(timeout ? { timeout, killSignal: 'SIGKILL' as const } : {}),
     })
     return stdout.replace(/\n$/, '')
   } catch (err) {
+    if (timeout && err && typeof err === 'object' && (err as { killed?: boolean }).killed) {
+      throw new TermbusError(AUTOMATION_WAIT_MESSAGE(timeout), 7)
+    }
     const stderr =
       err && typeof err === 'object' && 'stderr' in err
         ? String((err as { stderr?: unknown }).stderr ?? '')

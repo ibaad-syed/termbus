@@ -19,7 +19,8 @@ import {
 } from '../core/machines.js'
 import { controlDir, runTermbus, sshOptions } from '../core/remote.js'
 import { activeRunner, remoteContext } from '../core/seats.js'
-import { addMachine, type SetupDeps } from '../machine/setup.js'
+import { addMachine, hostKeyFingerprint, type SetupDeps } from '../machine/setup.js'
+import { automationCheck, describeAutomation, type AutomationResult } from '../machine/automation.js'
 import { packageRoot } from './install-skill.js'
 
 const USAGE = `usage: termbus machine <command>
@@ -110,6 +111,10 @@ export async function cmdMachine(argv: string[]): Promise<void> {
       'peer-seat': { type: 'string' },
       'peer-home': { type: 'string' },
       'peer-bin': { type: 'string' },
+      // internal: `machine ping` / `machine automation`, run by `machine add`
+      'accept-new': { type: 'boolean' },
+      'automation-wait': { type: 'string' },
+      wait: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
     allowPositionals: true,
@@ -189,20 +194,20 @@ export async function cmdMachine(argv: string[]): Promise<void> {
       return
     }
     case 'ping': {
-      // can this seat reach <a>? (the way back, checked by `machine add`)
+      // can this seat reach <a>? (the way back, checked by `machine add`, which
+      // passes --accept-new: first contact takes the host key, never a changed one)
       const reg = loadRegistry()
       if (!reg || !a || !reg.machines[a]) {
         console.log(JSON.stringify({ ok: false, error: `${a ?? '?'} is not registered here` }))
         return
       }
-      try {
-        const r = await runTermbus(remoteContext(reg), a, ['seat', '--json'], { timeoutMs: 15_000 })
-        if (r.code !== 0) throw new Error(r.stderr.trim().split('\n')[0] || `exit ${r.code}`)
-        const info = JSON.parse(r.stdout) as { seat: string; version: string }
-        console.log(JSON.stringify({ ok: true, seat: info.seat, version: info.version }))
-      } catch (e) {
-        console.log(JSON.stringify({ ok: false, error: e instanceof Error ? e.message.split('\n')[0] : String(e) }))
-      }
+      console.log(JSON.stringify(await pingSeat(reg, a, { acceptNew: !!values['accept-new'], automationWaitS: Number(values['automation-wait']) || 0 })))
+      return
+    }
+    case 'automation': {
+      // can termbus, reached over SSH, drive iTerm2 here? (waits for the person to click Allow)
+      const r = await automationCheck(activeRunner(), (Number(values.wait) || 0) * 1000 || 5000)
+      console.log(values.json ? JSON.stringify(r) : describeAutomation(seatInfo().name ?? 'this Mac', r))
       return
     }
     default:
@@ -241,5 +246,41 @@ async function listMachines(json: boolean): Promise<void> {
   for (const r of [self, ...rows]) {
     const v = 'version' in r && r.version ? r.version : '-'
     console.log(`${r.name.padEnd(w)} ${r.status.padEnd(8)} ${String(v).padEnd(8)} ${String(r.seat ?? '?').padEnd(34)} ${r.ssh}`)
+  }
+}
+
+export interface PingResult {
+  ok: boolean
+  seat?: string
+  version?: string
+  error?: string
+  /** set when this call accepted the host key on first contact */
+  hostKey?: string
+  automation?: AutomationResult
+}
+
+/** Reach `name` from here: its seat, optionally accepting a new host key and checking its iTerm2 automation. */
+export async function pingSeat(reg: Registry, name: string, o: { acceptNew?: boolean; automationWaitS?: number } = {}): Promise<PingResult> {
+  const ctx = remoteContext(reg)
+  try {
+    const r = await runTermbus(ctx, name, ['seat', '--json'], { timeoutMs: 15_000, acceptNew: o.acceptNew })
+    if (r.code !== 0) throw new Error(r.stderr.trim().split('\n')[0] || `exit ${r.code}`)
+    const info = JSON.parse(r.stdout) as { seat: string; version: string }
+    const out: PingResult = { ok: true, seat: info.seat, version: info.version }
+    const fp = await hostKeyFingerprint(ctx.run!, r.stderr)
+    if (fp) out.hostKey = fp
+    if (o.automationWaitS) {
+      const a = await runTermbus(ctx, name, ['machine', 'automation', '--json', '--wait', String(o.automationWaitS)], {
+        timeoutMs: (o.automationWaitS + 15) * 1000,
+      })
+      try {
+        out.automation = JSON.parse(a.stdout) as AutomationResult
+      } catch {
+        out.automation = { status: 'error', detail: a.stderr.trim().split('\n')[0] || `exit ${a.code}` }
+      }
+    }
+    return out
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message.split('\n')[0] : String(e) }
   }
 }

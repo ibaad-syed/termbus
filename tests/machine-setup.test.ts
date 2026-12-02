@@ -17,10 +17,13 @@ interface World {
   interactive: boolean
   pingOk: boolean
   seatless: boolean
+  hostKey: 'known' | 'new' | 'changed'
+  automation: string
+  backAutomation: string | null
 }
 
 function harness(w: Partial<World> = {}) {
-  const world: World = { keyAuthorized: true, remoteVersion: '0.6.0', tailscale: 'running', sshHere: true, confirmAnswers: true, interactive: true, pingOk: true, seatless: false, ...w }
+  const world: World = { keyAuthorized: true, remoteVersion: '0.6.0', tailscale: 'running', sshHere: true, confirmAnswers: true, interactive: true, pingOk: true, seatless: false, hostKey: 'known', automation: 'ok', backAutomation: 'ok', ...w }
   const home = mkdtempSync(join(tmpdir(), 'tb-setup-'))
   mkdirSync(join(home, '.ssh'), { recursive: true })
   writeFileSync(join(home, '.ssh', 'id_ed25519.pub'), 'ssh-ed25519 AAAAmine me@laptop\n')
@@ -38,8 +41,17 @@ function harness(w: Partial<World> = {}) {
       world.keyAuthorized = true
       return ok()
     }
+    if (file === 'ssh-keygen' && args[0] === '-l') return ok('# Host aaron-mini found: line 3\naaron-mini ED25519 SHA256:AbCdEf123\n')
     if (file === 'ssh') {
       const cmd = args[args.length - 1]
+      if (world.hostKey === 'changed') {
+        return { code: 255, stdout: '', stderr: '@@@@@@@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n@@@@@@@@@@@\nHost key verification failed.\n' }
+      }
+      if (world.hostKey === 'new' && cmd === 'true') {
+        world.hostKey = 'known'
+        return { code: 0, stdout: '', stderr: "Warning: Permanently added 'aaron-mini' (ED25519) to the list of known hosts.\n" }
+      }
+      if (cmd.includes(' machine automation ')) return ok(JSON.stringify({ status: world.automation }))
       if (!world.keyAuthorized) return { code: 255, stdout: '', stderr: 'aaron@mini: Permission denied (publickey,password,keyboard-interactive).' }
       if (cmd === 'true') return ok()
       if (cmd.includes('__TB__')) {
@@ -54,7 +66,15 @@ function harness(w: Partial<World> = {}) {
       }
       if (cmd.includes('cat ~/.ssh/id_ed25519.pub')) return ok('ssh-ed25519 AAAAtheirs termbus aaron@aarons-mac-mini\n')
       if (cmd.includes(' machine link ')) return ok(JSON.stringify({ self: { name: 'mini', seat: 'aaron@aarons-mac-mini' } }))
-      if (cmd.includes(' machine ping ')) return ok(JSON.stringify(world.pingOk ? { ok: true, seat: 'me@laptop' } : { ok: false, error: 'machine "laptop" is offline or unreachable' }))
+      if (cmd.includes(' machine ping ')) {
+        return ok(
+          JSON.stringify(
+            world.pingOk
+              ? { ok: true, seat: 'me@laptop', hostKey: 'laptop.tail1234.ts.net ED25519 SHA256:Back999', ...(world.backAutomation ? { automation: { status: world.backAutomation } } : {}) }
+              : { ok: false, error: 'machine "laptop" is offline or unreachable' },
+          ),
+        )
+      }
       if (cmd.includes(' install-skill')) return ok('installed')
       if (cmd.endsWith(' seat --json')) return world.seatless ? { code: 1, stdout: '', stderr: 'termbus: unknown command "seat"' } : ok('{}')
       return ok()
@@ -153,6 +173,46 @@ describe('machine add', () => {
     const h = harness()
     await expect(addMachine(h.deps, 'hq', 'x')).rejects.toThrow(/invalid seat name/)
     await expect(addMachine({ ...h.deps }, 'laptop', 'x', { selfName: 'laptop' })).rejects.toThrow(/this Mac's own name/)
+  })
+})
+
+describe('machine add: host keys and the Automation prompt', () => {
+  it('first contact accepts a new host key (accept-new, setup only) and prints its fingerprint', async () => {
+    const h = harness({ hostKey: 'new' })
+    await addMachine(h.deps, 'mini', 'aaron@mini')
+    const first = h.calls.find((c) => c.file === 'ssh')!
+    expect(first.args.join(' ')).toContain('StrictHostKeyChecking=accept-new')
+    expect(h.out.some((l) => l.includes("first contact: accepted aaron@mini's host key aaron-mini ED25519 SHA256:AbCdEf123"))).toBe(true)
+  })
+
+  it('the way back accepts this Mac’s key on first contact too, and says so', async () => {
+    const h = harness()
+    await addMachine(h.deps, 'mini', 'aaron@mini')
+    const ping = h.calls.map((c) => c.args[c.args.length - 1] ?? '').find((c) => c.includes(' machine ping '))!
+    expect(ping).toContain('--accept-new')
+    expect(ping).toContain('--automation-wait 90')
+    expect(h.out).toContain("mini accepted this Mac's host key on first contact: laptop.tail1234.ts.net ED25519 SHA256:Back999")
+  })
+
+  it('a CHANGED host key is refused with the MITM / reinstalled warning and the ssh-keygen -R hint', async () => {
+    const h = harness({ hostKey: 'changed' })
+    await expect(addMachine(h.deps, 'mini', 'aaron@mini')).rejects.toThrow(/NOT the one this Mac saved[\s\S]*intercepting[\s\S]*ssh-keygen -R mini/)
+  })
+
+  it('asks the person to click Allow on the other Mac, then on this one, and reports each', async () => {
+    const h = harness({ automation: 'waiting', backAutomation: 'denied' })
+    await addMachine(h.deps, 'mini', 'aaron@mini')
+    expect(h.out.some((l) => l.startsWith(`On mini's screen, click Allow on "sshd-keygen-wrapper wants to control iTerm2" (once)`))).toBe(true)
+    expect(h.out.some((l) => /iTerm2 on mini: still waiting/.test(l))).toBe(true)
+    expect(h.out.some((l) => /On THIS Mac's screen, click Allow/.test(l))).toBe(true)
+    expect(h.out.some((l) => /iTerm2 on macbook-pro: permission DENIED/.test(l))).toBe(true)
+    const auto = h.calls.find((c) => (c.args[c.args.length - 1] ?? '').includes(' machine automation '))!
+    expect(auto.opts?.timeoutMs).toBe(105_000) // its own, longer wait
+  })
+
+  it('normal runtime ssh stays strict about host keys', async () => {
+    const { sshOptions } = await import('../src/core/remote.js')
+    expect(sshOptions('/d').join(' ')).not.toContain('StrictHostKeyChecking')
   })
 })
 

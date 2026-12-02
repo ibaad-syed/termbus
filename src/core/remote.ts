@@ -62,7 +62,13 @@ export const defaultRunner: Runner = (file, args, opts = {}) =>
 
 export class MachineOfflineError extends TermbusError {
   constructor(public readonly machine: string, detail: string) {
-    super(`machine "${machine}" is offline or unreachable${detail ? ` (${detail})` : ''} — \`termbus machine list\` shows which are up`, 6)
+    super(
+      /Host key verification failed|IDENTIFICATION HAS CHANGED/.test(detail)
+        ? `machine "${machine}" was not reached: its SSH host key is unknown here or has changed (${detail}) — ` +
+            `\`termbus machine add\` accepts it on first contact; a CHANGED key means a reinstalled Mac or someone in between (see \`ssh-keygen -R <host>\`)`
+        : `machine "${machine}" is offline or unreachable${detail ? ` (${detail})` : ''} — \`termbus machine list\` shows which are up`,
+      6,
+    )
   }
 }
 
@@ -87,9 +93,11 @@ export function controlDir(home = homedir()): string {
  * went to sleep mid-call, and one shared connection per seat for 60 s so a
  * `list` across seats costs one handshake.
  */
-export function sshOptions(dir = controlDir()): string[] {
+export function sshOptions(dir = controlDir(), o: { acceptNew?: boolean } = {}): string[] {
   return [
     '-o', 'BatchMode=yes',
+    // only `machine add` takes a host key it has never seen (and never a changed one)
+    ...(o.acceptNew ? ['-o', 'StrictHostKeyChecking=accept-new'] : []),
     '-o', 'ConnectTimeout=3',
     '-o', 'ServerAliveInterval=5',
     '-o', 'ServerAliveCountMax=2',
@@ -114,7 +122,19 @@ export interface RemoteContext {
 }
 
 function firstLine(s: string): string {
-  return s.trim().split('\n').filter((l) => !/^Warning: Permanently added/.test(l))[0] ?? ''
+  const lines = s.trim().split('\n').filter((l) => !/^Warning: Permanently added/.test(l))
+  // a changed host key prints a banner first; the verdict is the line that matters
+  return lines.find((l) => /Host key verification failed/.test(l)) ?? lines.find((l) => !/^@+$/.test(l.trim())) ?? ''
+}
+
+/**
+ * How long one osascript may take on the other Mac before it is killed there:
+ * macOS can hold it for minutes behind the one-time "wants to control iTerm2"
+ * prompt, and a killed SSH client would leave it hanging. Short calls get a
+ * budget inside their own deadline; long ones (ask) 20 s per call.
+ */
+export function remoteOsaBudgetMs(timeoutMs: number): number {
+  return timeoutMs <= 30_000 ? Math.max(2000, timeoutMs - 4000) : 20_000
 }
 
 /** Run a raw shell command line on a seat. Throws when the seat is offline. */
@@ -122,7 +142,7 @@ export async function sshRun(
   ctx: RemoteContext,
   machine: string,
   command: string,
-  opts: { timeoutMs?: number; input?: string } = {},
+  opts: { timeoutMs?: number; input?: string; acceptNew?: boolean } = {},
 ): Promise<RunResult> {
   const entry = ctx.reg.machines[machine]
   if (!entry) throw new TermbusError(`no machine "${machine}" — see \`termbus machine list\``)
@@ -131,7 +151,7 @@ export async function sshRun(
   // real ssh needs the folder; a stubbed runner (tests) never touches the disk
   if (run === defaultRunner) mkdirSync(dir, { recursive: true, mode: 0o700 })
   const timeoutMs = opts.timeoutMs ?? 15_000
-  const res = await run('ssh', [...sshOptions(dir), entry.ssh, command], { timeoutMs, input: opts.input })
+  const res = await run('ssh', [...sshOptions(dir, { acceptNew: opts.acceptNew }), entry.ssh, command], { timeoutMs, input: opts.input })
   if (res.timedOut) throw new MachineTimeoutError(machine, timeoutMs)
   if (res.code === 255) throw new MachineOfflineError(machine, firstLine(res.stderr))
   return res
@@ -145,13 +165,14 @@ export async function runTermbus(
   ctx: RemoteContext,
   machine: string,
   argv: string[],
-  opts: { timeoutMs?: number; input?: string } = {},
+  opts: { timeoutMs?: number; input?: string; acceptNew?: boolean } = {},
 ): Promise<RunResult> {
   const entry = ctx.reg.machines[machine]
   if (!entry) throw new TermbusError(`no machine "${machine}" — see \`termbus machine list\``)
-  let res = await sshRun(ctx, machine, remoteTermbusCommand(entry, argv), opts)
+  const env = `TERMBUS_OSA_TIMEOUT_MS=${remoteOsaBudgetMs(opts.timeoutMs ?? 15_000)} `
+  let res = await sshRun(ctx, machine, env + remoteTermbusCommand(entry, argv), opts)
   if (entry.bin && (res.code === 126 || res.code === 127)) {
-    res = await sshRun(ctx, machine, remoteTermbusCommand({}, argv), opts)
+    res = await sshRun(ctx, machine, env + remoteTermbusCommand({}, argv), opts)
   }
   if (res.code === 127 && /termbus: (command )?not found|command not found: termbus/.test(res.stderr)) {
     throw new TermbusError(`termbus is not installed on "${machine}" — run \`termbus machine add ${machine} ${entry.ssh}\` again to install it`)

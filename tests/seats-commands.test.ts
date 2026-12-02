@@ -18,7 +18,8 @@ vi.mock('../src/backends/detect.js', () => ({
     sendText: async (id: string, text: string) => void sent.push({ id, text }),
   }),
 }))
-vi.mock('../src/core/occupant.js', () => ({
+vi.mock('../src/core/occupant.js', async (orig) => ({
+  ...(await orig<typeof import('../src/core/occupant.js')>()),
   occupantForPane: async (p: Pane) => (p.id === 'A' ? { kind: 'claude', command: 'claude' } : { kind: 'shell', command: null }),
 }))
 vi.mock('../src/core/envelope.js', async (orig) => ({
@@ -77,7 +78,8 @@ afterEach(() => {
   process.exitCode = undefined
 })
 
-const remoteCmd = (c: Call) => c.args[c.args.length - 1]
+// the remote command, without the per-call osascript deadline in front
+const remoteCmd = (c: Call) => c.args[c.args.length - 1].replace(/^TERMBUS_OSA_TIMEOUT_MS=\d+ /, '')
 
 describe('no machines.json: v0.5 behaviour', () => {
   it('list prints the v0.5 table and never runs ssh', async () => {
@@ -136,6 +138,46 @@ describe('with machines', () => {
     answer = () => ({ code: 255, stdout: '', stderr: 'ssh: connect to host mini-host port 22: Operation timed out' })
     await cmdList([])
     expect(out.some((l) => /^mini +offline/.test(l))).toBe(true)
+  })
+
+  it('every remote call carries an osascript deadline that ends inside its own', async () => {
+    answer = () => ({ code: 0, stdout: 'x\n', stderr: '' })
+    await cmdCheck(['mini:w1.t1.p1'])
+    expect(calls[0].args[calls[0].args.length - 1]).toMatch(/^TERMBUS_OSA_TIMEOUT_MS=11000 \/opt\/node /)
+    expect(calls[0].timeoutMs).toBe(15_000)
+  })
+
+  it('list: SSH reached the Mac but iTerm2 is behind the Automation prompt → "needs permission", not offline', async () => {
+    answer = () => ({ code: 7, stdout: '', stderr: 'termbus: iTerm2 did not answer within 8s — macOS is probably asking … "sshd-keygen-wrapper" …\n' })
+    await cmdList([])
+    expect(out.some((l) => /^mini +needs permission — click Allow on mini's screen \(Automation → iTerm2\)$/.test(l))).toBe(true)
+    expect(out.some((l) => /offline/.test(l))).toBe(false)
+  })
+
+  it('list: denied, iTerm2 closed, nobody logged in each get their own words', async () => {
+    for (const [stderr, want] of [
+      ['termbus: macOS blocked automation of iTerm2. Fix: …', /permission denied — on mini: System Settings/],
+      ['termbus: iTerm2 is not running on this Mac — open it there', /iTerm2 not running/],
+      ["termbus: no one is logged in at this Mac's screen", /no one logged in/],
+    ] as const) {
+      out.length = 0
+      answer = () => ({ code: 7, stdout: '', stderr })
+      await cmdList([])
+      expect(out.some((l) => /^mini /.test(l) && want.test(l))).toBe(true)
+    }
+  })
+
+  it('list: an ssh-level timeout with SSH still answering reads as needs permission (older termbus there)', async () => {
+    answer = (c) => (remoteCmd(c) === 'true' ? { code: 0, stdout: '', stderr: '' } : { code: 124, stdout: '', stderr: '', timedOut: true })
+    await cmdList([])
+    expect(out.some((l) => /^mini +needs permission/.test(l))).toBe(true)
+  })
+
+  it('list: a Mac that is off still fails fast as offline (one ssh call, no probe)', async () => {
+    answer = () => ({ code: 255, stdout: '', stderr: 'ssh: connect to host mini-host port 22: Operation timed out' })
+    await cmdList([])
+    expect(out.some((l) => /^mini +offline +—/.test(l))).toBe(true)
+    expect(calls).toHaveLength(1)
   })
 
   it('list --here stays local', async () => {

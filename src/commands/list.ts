@@ -6,7 +6,10 @@ import { departmentOf, loadOrg } from '../core/org.js'
 import { isAgentKind } from '../core/agents.js'
 import { otherSeats, type Registry } from '../core/machines.js'
 import { parseRemoteJson, runTermbus, type RemoteContext } from '../core/remote.js'
-import { explainOldRemote, remoteContext, seatRegistry } from '../core/seats.js'
+import { activeRunner, explainOldRemote, remoteContext, seatRegistry } from '../core/seats.js'
+import { MachineTimeoutError, sshRun } from '../core/remote.js'
+import { TermbusError } from '../core/errors.js'
+import { classifyRemoteFailure, consoleUser, itermRunning, seatStatusText } from '../machine/automation.js'
 
 export interface ListedPane {
   id: string
@@ -24,19 +27,33 @@ export interface ListedPane {
   [k: string]: unknown
 }
 
-export type SeatListing = { machine: string; panes: ListedPane[] } | { machine: string; offline: true; error: string }
+export type SeatStatus = 'offline' | 'waiting' | 'denied' | 'not-running' | 'no-console' | 'error'
+
+export type SeatListing =
+  | { machine: string; panes: ListedPane[] }
+  | { machine: string; offline: true; status: SeatStatus; error: string }
 
 /** Every other seat's panes, in parallel; a seat that does not answer is reported offline. */
-export async function listOtherSeats(ctx: RemoteContext, timeoutMs = 8000): Promise<SeatListing[]> {
+export async function listOtherSeats(ctx: RemoteContext, timeoutMs = 12_000): Promise<SeatListing[]> {
   return Promise.all(
     otherSeats(ctx.reg).map(async (machine): Promise<SeatListing> => {
       try {
         const res = explainOldRemote(machine, await runTermbus(ctx, machine, ['list', '--here', '--json'], { timeoutMs }))
-        if (res.code !== 0) return { machine, offline: true, error: res.stderr.trim().split('\n')[0] || `exit ${res.code}` }
+        if (res.code !== 0) {
+          // SSH got there: say what stopped termbus, not "offline"
+          const why = classifyRemoteFailure(res.stderr)
+          const error = res.stderr.trim().split('\n')[0] || `exit ${res.code}`
+          return why ? { machine, offline: true, status: why, error: seatStatusText(machine, why) } : { machine, offline: true, status: 'error', error }
+        }
         const panes = parseRemoteJson<ListedPane[]>(machine, res)
         return { machine, panes: panes.map((p) => ({ ...p, isSelf: false, machine, target: `${machine}:${p.label}` })) }
       } catch (e) {
-        return { machine, offline: true, error: e instanceof Error ? e.message : String(e) }
+        if (e instanceof MachineTimeoutError) {
+          // connected but no answer (an older termbus there hung on the Automation prompt?): is SSH itself fine?
+          const alive = await sshRun(ctx, machine, 'true', { timeoutMs: 5000 }).then((r) => r.code === 0, () => false)
+          if (alive) return { machine, offline: true, status: 'waiting', error: seatStatusText(machine, 'waiting') }
+        }
+        return { machine, offline: true, status: 'offline', error: e instanceof Error ? e.message : String(e) }
       }
     }),
   )
@@ -58,7 +75,10 @@ export function formatSeatTable(reg: Registry, local: ListedPane[], others: Seat
   const lw = Math.max(10, ...all.map((x) => x.label.length))
   const lines = [`${'MACHINE'.padEnd(w)} ${'LABEL'.padEnd(lw)} OCCUPANT  STATE   TTY        TITLE`]
   for (const x of all) lines.push(`${x.machine.padEnd(w)} ${row(x.pane, x.label.padEnd(lw))}`)
-  for (const s of others) if ('offline' in s) lines.push(`${s.machine.padEnd(w)} offline  — ${s.error}`)
+  for (const s of others) {
+    if (!('offline' in s)) continue
+    lines.push(s.status === 'offline' || s.status === 'error' ? `${s.machine.padEnd(w)} ${s.status.padEnd(8)} — ${s.error}` : `${s.machine.padEnd(w)} ${s.error}`)
+  }
   return lines
 }
 
@@ -66,6 +86,7 @@ export async function cmdList(argv: string[]): Promise<void> {
   const { values } = parseArgs({ args: argv, options: { json: { type: 'boolean' }, here: { type: 'boolean' } } })
   const reg = values.here ? null : seatRegistry()
   const backend = detectBackend()
+  if (values.here && process.env.SSH_CONNECTION) await assertDrivable()
   const remote = reg && otherSeats(reg).length > 0 ? listOtherSeats(remoteContext(reg)) : null
   const panes = await backend.listPanes()
   const org = loadOrg()
@@ -88,7 +109,7 @@ export async function cmdList(argv: string[]): Promise<void> {
     if (values.json) {
       const local = enriched.map((p) => ({ ...p, machine: reg.self.name, target: p.label }))
       console.log(JSON.stringify([...local, ...others.flatMap((s) => ('panes' in s ? s.panes : []))], null, 2))
-      for (const s of others) if ('offline' in s) console.error(`termbus: ${s.machine} offline — ${s.error}`)
+      for (const s of others) if ('offline' in s) console.error(`termbus: ${s.machine} ${s.status === 'offline' ? 'offline — ' : ''}${s.error}`)
       return
     }
     for (const l of formatSeatTable(reg, enriched, others)) console.log(l)
@@ -102,4 +123,14 @@ export async function cmdList(argv: string[]): Promise<void> {
   console.log('LABEL      OCCUPANT  STATE   TTY        TITLE')
   for (const p of enriched) console.log(row(p, p.label))
   if (enriched.some((p) => p.marked)) console.log('* marked with `termbus mark` (unmark: termbus unmark <target>)')
+}
+
+/**
+ * Another seat is asking over SSH: never launch iTerm2 for it, and say plainly
+ * when no one is at this Mac or iTerm2 is closed (shown there as the seat's status).
+ */
+async function assertDrivable(): Promise<void> {
+  const run = activeRunner()
+  if ((await consoleUser(run)) === 'root') throw new TermbusError('no one is logged in at this Mac\'s screen — termbus needs a logged-in user with iTerm2 open', 7)
+  if (!(await itermRunning(run))) throw new TermbusError('iTerm2 is not running on this Mac — open it there', 7)
 }
