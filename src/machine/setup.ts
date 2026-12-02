@@ -15,7 +15,7 @@ import {
 } from '../core/machines.js'
 import { controlDir, runTermbus, sshOptions, type RunResult, type Runner } from '../core/remote.js'
 import { shellQuote } from '../restore/resume-command.js'
-import { RESTART_SERVICES_BY_SIGNAL } from '../core/launchd.js'
+import { describeServiceInstallUpdate, RESTART_SERVICES_BY_SIGNAL, serviceInstallUpdateScript } from '../core/launchd.js'
 import { ALLOW_HOWTO, describeAutomation, type AutomationResult } from './automation.js'
 import { ALLOW_SERVICE_HOWTO } from '../service/server.js'
 
@@ -461,6 +461,11 @@ async function installRemote(deps: SetupDeps, target: string, fromLocal: boolean
   deps.out(`installing ${fromLocal ? 'this termbus' : spec} on ${target}…`)
   const r = await ssh(deps, target, `/bin/zsh -ilc ${shellQuote(`npm install -g ${spec}`)} </dev/null`, 10 * 60_000)
   if (r.code !== 0) throw new TermbusError(`npm install on ${target} failed: ${r.stderr.trim().split('\n').slice(-1)[0] ?? ''}`)
+  // the background service there may run another Node's termbus (an nvm version
+  // that is not on PATH): update that install too, with its own npm, keeping its node
+  const svc = await ssh(deps, target, `/bin/zsh -ilc ${shellQuote(serviceInstallUpdateScript(`"${spec}"`))} </dev/null`, 10 * 60_000)
+  const line = describeServiceInstallUpdate(svc.stdout, target)
+  if (line) deps.out(line)
   // its background services should run the new code. Not `launchctl kickstart`
   // from this SSH session: signal them and let launchd start them itself, so
   // macOS keeps seeing the service it allowed to control iTerm2

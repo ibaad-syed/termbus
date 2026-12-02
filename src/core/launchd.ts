@@ -110,3 +110,48 @@ export const RESTART_SERVICES_BY_SIGNAL =
   'for l in com.termbus.snapshot com.termbus.bridge; do ' +
   'p=$(launchctl print gui/$(id -u)/$l 2>/dev/null | awk \'/^\\tpid = /{print $3; exit}\'); ' +
   '[ -n "$p" ] && kill "$p"; done; true'
+
+/**
+ * Shell script: bring the termbus that the background service runs up to
+ * `spec`, when it is not the termbus on PATH. The plist may name another
+ * Node's install (nvm v22.17.1 while PATH is v22.23.4): `npm install -g` on
+ * PATH never reaches it and the service silently stays on the old version.
+ * It installs with THAT node's own npm (its sibling) and never touches the
+ * plist, whose node is what macOS approved to control iTerm2. Prints one
+ * `__TB__svc=<same|none|other|nonpm|updated|failed> …` line.
+ * `spec` is inserted as is: `termbus@1.2.3` or `"$HOME/.termbus-x.tgz"`.
+ */
+export function serviceInstallUpdateScript(spec: string, label = 'com.termbus.snapshot'): string {
+  return [
+    `plist="$HOME/Library/LaunchAgents/${label}.plist"`,
+    'if [ ! -f "$plist" ]; then echo "__TB__svc=none"; exit 0; fi',
+    'node=$(plutil -extract ProgramArguments.0 raw -o - "$plist" 2>/dev/null)',
+    'cli=$(plutil -extract ProgramArguments.1 raw -o - "$plist" 2>/dev/null)',
+    'case "$cli" in */node_modules/termbus/dist/cli.js) ;; *) echo "__TB__svc=other $cli"; exit 0;; esac',
+    'root=${cli%/termbus/dist/cli.js}',
+    'pathroot=$(npm root -g 2>/dev/null)',
+    'if [ -n "$pathroot" ] && [ "$(cd "$root" 2>/dev/null && pwd -P)" = "$(cd "$pathroot" 2>/dev/null && pwd -P)" ]; then echo "__TB__svc=same"; exit 0; fi',
+    'bindir=$(dirname "$node")',
+    'if [ ! -x "$bindir/npm" ]; then echo "__TB__svc=nonpm $root $node"; exit 0; fi',
+    `if PATH="$bindir:$PATH" "$bindir/npm" install -g ${spec} >&2; then echo "__TB__svc=updated $root $node"; else echo "__TB__svc=failed $root $node"; fi`,
+  ].join('\n')
+}
+
+/** The one line to show for the script's result, or null when there was nothing to do. */
+export function describeServiceInstallUpdate(stdout: string, where = 'this Mac'): string | null {
+  const m = stdout.match(/^__TB__svc=(\w+)(?: (\S+))?(?: (\S+))?/m)
+  if (!m) return `could not check which termbus the background service on ${where} runs`
+  const [, what, root, node] = m
+  switch (what) {
+    case 'updated':
+      return `the background service on ${where} runs the termbus in ${root} (node ${node}), not the one on PATH — updated it there too, keeping its node`
+    case 'failed':
+      return `the background service on ${where} runs the termbus in ${root} (node ${node}), not the one on PATH — updating it there FAILED (see above); run: PATH="${node.replace(/\/node$/, '')}:$PATH" npm install -g termbus`
+    case 'nonpm':
+      return `the background service on ${where} runs the termbus in ${root} with node ${node}, which has no npm beside it — update that install by hand`
+    case 'other':
+      return `the background service on ${where} runs ${root ?? 'an unusual path'} — not updated`
+    default:
+      return null // same install as PATH, or no service
+  }
+}

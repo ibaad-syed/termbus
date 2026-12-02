@@ -5,12 +5,10 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { TermbusError } from '../core/errors.js'
 import { packageRoot } from './install-skill.js'
-import { RESTART_SERVICES_BY_SIGNAL } from '../core/launchd.js'
+import { describeServiceInstallUpdate, RESTART_SERVICES_BY_SIGNAL, serviceInstallUpdateScript } from '../core/launchd.js'
 
 const execFileP = promisify(execFile)
 
-/** launchd services termbus may have installed; restarted to pick up new code. */
-const SERVICES = ['com.termbus.snapshot', 'com.termbus.bridge']
 
 export async function cmdUpdate(argv: string[] = []): Promise<void> {
   if (argv.includes('--help') || argv.includes('-h')) {
@@ -32,26 +30,20 @@ export async function cmdUpdate(argv: string[] = []): Promise<void> {
 
   // the new code is on disk; run its setup with the NEW binary
   const problems: string[] = []
+  // the background service may run another Node's termbus: update that one too (keeping its node)
+  const svc = spawnSync('/bin/sh', ['-c', serviceInstallUpdateScript('termbus@latest')], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
+  const svcLine = describeServiceInstallUpdate(svc.stdout ?? '')
+  if (svcLine) console.log(svcLine)
+  if (/^__TB__svc=failed/m.test(svc.stdout ?? '')) problems.push('the termbus the background service uses was not updated (see above)')
   if (existsSync(join(homedir(), '.claude', 'skills', 'termbus'))) {
     const skill = spawnSync('termbus', ['install-skill'], { stdio: 'inherit' })
     if (skill.status !== 0) problems.push('refreshing the Claude Code skill failed — run `termbus install-skill`')
   }
-  const uid = process.getuid?.()
-  if (process.env.SSH_CONNECTION) {
-    // from SSH: let launchd restart them itself (see RESTART_SERVICES_BY_SIGNAL)
-    const r = spawnSync('/bin/sh', ['-c', RESTART_SERVICES_BY_SIGNAL], { stdio: 'inherit' })
-    if (r.status !== 0) problems.push('could not restart the background services — they pick up the update at the next login')
-    else console.log('asked launchd to restart the background services')
-  }
-  for (const label of process.env.SSH_CONNECTION ? [] : SERVICES) {
-    if (!existsSync(join(homedir(), 'Library', 'LaunchAgents', `${label}.plist`))) continue
-    try {
-      await execFileP('launchctl', ['kickstart', '-k', `gui/${uid}/${label}`])
-      console.log(`restarted ${label}`)
-    } catch (e) {
-      problems.push(`could not restart ${label}: ${e instanceof Error ? e.message : String(e)}`)
-    }
-  }
+  // let launchd restart them itself (see RESTART_SERVICES_BY_SIGNAL): the restarted
+  // process is the one macOS already allows to control iTerm2
+  const r = spawnSync('/bin/sh', ['-c', RESTART_SERVICES_BY_SIGNAL], { stdio: 'inherit' })
+  if (r.status !== 0) problems.push('could not restart the background services — they pick up the update at the next login')
+  else console.log('asked launchd to restart the background services')
   if (problems.length > 0) throw new TermbusError(`updated, but:\n  ${problems.join('\n  ')}`)
   const v = spawnSync('termbus', ['--version'], { encoding: 'utf8' })
   console.log(`done${v.stdout ? ` — termbus ${v.stdout.trim()}` : ''}`)
