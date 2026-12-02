@@ -82,6 +82,8 @@ async function main(): Promise<void> {
       return (await import('./commands/machine.js')).cmdSeat(rest)
     case 'move':
       return (await import('./commands/move.js')).cmdMove(rest)
+    case 'trust':
+      return (await import('./commands/trust.js')).cmdTrust(rest)
     case 'open-agent':
       return (await import('./commands/move.js')).cmdOpenAgent(rest)
     case 'memory':

@@ -14,6 +14,9 @@ export default defineConfig({
       TERMBUS_MEMORY_FILE: '/nonexistent/termbus-tests/memory.json',
       TERMBUS_ORG_FILE: '/nonexistent/termbus-tests/org.json',
       TERMBUS_ENDPOINTS_FILE: '/nonexistent/termbus-tests/endpoints.json',
+      // never read or write the developer's own Claude / Codex settings
+      TERMBUS_CLAUDE_JSON: '/nonexistent/termbus-tests/claude.json',
+      TERMBUS_CODEX_CONFIG: '/nonexistent/termbus-tests/codex-config.toml',
       // tests never act as a seat reached over SSH, even when run over SSH
       SSH_CONNECTION: '',
       TERMBUS_OSA_TIMEOUT_MS: '',

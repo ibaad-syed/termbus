@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A moved session keeps its folder trust.** If the folder was trusted on the source Mac — Claude Code's "Is this a project you trust?" accepted for it or a parent (`~/.claude.json`), or Codex's `trust_level = "trusted"` (`~/.codex/config.toml`) — `move` and `restore --on` mark the session's folder trusted on the other Mac before it opens, so it no longer stops at that question. Only that folder, only when the source trusted it; the files are edited atomically and nothing else in them changes (Codex: a one-table edit). `--dry-run` says "carries folder trust" or "folder not trusted on <Mac>: Claude will ask".
+
 ## 0.6.4 — 2026-12-02
 
 Includes everything from 0.6.3, which was tagged but never published.

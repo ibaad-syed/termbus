@@ -1,0 +1,174 @@
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+
+/**
+ * Folder trust, carried with a moved session. Claude Code asks "Is this a
+ * project you trust?" for a folder (or any parent) the user has not accepted;
+ * Codex keeps `trust_level = "trusted"` per project. A session moved to a
+ * folder the user trusted on the other Mac should not stop at that question —
+ * but trust is never invented: only what the source trusted is carried, and
+ * only for the session's own folder.
+ */
+
+export function claudeJsonFile(env: Record<string, string | undefined> = process.env, home = homedir()): string {
+  return env.TERMBUS_CLAUDE_JSON ?? join(home, '.claude.json')
+}
+
+export function codexConfigFile(env: Record<string, string | undefined> = process.env, home = homedir()): string {
+  return env.TERMBUS_CODEX_CONFIG ?? join(home, '.codex', 'config.toml')
+}
+
+/** The folder and each parent up to `/`. */
+export function selfAndParents(dir: string): string[] {
+  const out: string[] = []
+  let d = dir.replace(/\/+$/, '') || '/'
+  for (;;) {
+    out.push(d)
+    const up = dirname(d)
+    if (up === d) return out
+    d = up
+  }
+}
+
+type ClaudeJson = { projects?: Record<string, { hasTrustDialogAccepted?: unknown } & Record<string, unknown>> } & Record<string, unknown>
+
+/**
+ * Claude Code's answer for `dir`: accepted for it or for any parent (that is
+ * how it decides). Returns the folder whose acceptance covers `dir`, or null.
+ */
+export function claudeTrustedBy(dir: string, file = claudeJsonFile()): string | null {
+  let j: ClaudeJson
+  try {
+    j = JSON.parse(readFileSync(file, 'utf8')) as ClaudeJson
+  } catch {
+    return null
+  }
+  for (const d of selfAndParents(dir)) if (j.projects?.[d]?.hasTrustDialogAccepted === true) return d
+  return null
+}
+
+/**
+ * Read-modify-write without tearing: Claude processes rewrite this file
+ * while they run. Write a temp file beside it and rename over; if the file
+ * changed between the read and the rename, start over (a few times).
+ */
+export function updateJsonAtomically<T>(file: string, fn: (j: T) => T | null): 'written' | 'unchanged' {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    let raw = '{}'
+    let mtime = 0
+    let mode = 0o600
+    if (existsSync(file)) {
+      raw = readFileSync(file, 'utf8')
+      const st = statSync(file)
+      mtime = st.mtimeMs
+      mode = st.mode & 0o777
+    }
+    const next = fn(JSON.parse(raw) as T)
+    if (next === null) return 'unchanged'
+    const tmp = `${file}.termbus-${process.pid}.tmp`
+    writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode })
+    chmodSync(tmp, mode)
+    const now = existsSync(file) ? statSync(file).mtimeMs : 0
+    if (now !== mtime) {
+      rmSync(tmp, { force: true })
+      continue // someone wrote meanwhile: read their version again
+    }
+    renameSync(tmp, file)
+    return 'written'
+  }
+  throw new Error(`${file} kept changing while termbus tried to update it — try again`)
+}
+
+/** Mark `dir` trusted for Claude Code (its own entry; every other key kept). */
+export function setClaudeTrust(dir: string, file = claudeJsonFile()): 'set' | 'already' {
+  if (claudeTrustedBy(dir, file)) return 'already'
+  const r = updateJsonAtomically<ClaudeJson>(file, (j) => {
+    if (j.projects?.[dir]?.hasTrustDialogAccepted === true) return null
+    return { ...j, projects: { ...(j.projects ?? {}), [dir]: { ...(j.projects?.[dir] ?? {}), hasTrustDialogAccepted: true } } }
+  })
+  return r === 'written' ? 'set' : 'already'
+}
+
+// ---- Codex: ~/.codex/config.toml, [projects."<path>"] trust_level = "trusted" ----
+
+/** Paths termbus writes into TOML as a basic string: no quotes, backslashes or control characters. */
+function tomlSafe(path: string): boolean {
+  return !/["\\\u0000-\u001f\u007f]/.test(path)
+}
+
+const header = (path: string) => `[projects."${path}"]`
+
+/** The lines of the `[projects."<path>"]` table: [start, end) of its body, or null. */
+function tableRange(lines: string[], path: string): { at: number; end: number } | null {
+  const h = header(path)
+  const at = lines.findIndex((l) => l.trim() === h)
+  if (at < 0) return null
+  let end = at + 1
+  while (end < lines.length && !/^\s*\[/.test(lines[end])) end++
+  return { at, end }
+}
+
+/** Codex's trust for `dir`: the folder itself or a parent marked trusted. Returns that folder, or null. */
+export function codexTrustedBy(dir: string, file = codexConfigFile()): string | null {
+  let text: string
+  try {
+    text = readFileSync(file, 'utf8')
+  } catch {
+    return null
+  }
+  const lines = text.split('\n')
+  for (const d of selfAndParents(dir)) {
+    if (!tomlSafe(d)) continue
+    const r = tableRange(lines, d)
+    if (r && lines.slice(r.at + 1, r.end).some((l) => /^\s*trust_level\s*=\s*"trusted"\s*(#.*)?$/.test(l))) return d
+  }
+  return null
+}
+
+/**
+ * Mark `dir` trusted for Codex with the smallest possible edit: set
+ * trust_level in its existing table, or append a new table at the end.
+ * Nothing else in the file is touched. Atomic like the JSON edit.
+ */
+export function setCodexTrust(dir: string, file = codexConfigFile()): 'set' | 'already' | 'skipped' {
+  if (!tomlSafe(dir)) return 'skipped'
+  if (codexTrustedBy(dir, file)) return 'already'
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const exists = existsSync(file)
+    const text = exists ? readFileSync(file, 'utf8') : ''
+    const mtime = exists ? statSync(file).mtimeMs : 0
+    const mode = exists ? statSync(file).mode & 0o777 : 0o600
+    const lines = text.split('\n')
+    const r = tableRange(lines, dir)
+    let next: string
+    if (r) {
+      const body = lines.slice(r.at + 1, r.end)
+      const i = body.findIndex((l) => /^\s*trust_level\s*=/.test(l))
+      if (i >= 0) body[i] = 'trust_level = "trusted"'
+      else body.unshift('trust_level = "trusted"')
+      next = [...lines.slice(0, r.at + 1), ...body, ...lines.slice(r.end)].join('\n')
+    } else {
+      const base = text.replace(/\n*$/, '')
+      next = `${base}${base ? '\n\n' : ''}${header(dir)}\ntrust_level = "trusted"\n`
+    }
+    mkdirSync(dirname(file), { recursive: true })
+    const tmp = `${file}.termbus-${process.pid}.tmp`
+    writeFileSync(tmp, next, { mode })
+    const now = existsSync(file) ? statSync(file).mtimeMs : 0
+    if (now !== mtime) {
+      rmSync(tmp, { force: true })
+      continue
+    }
+    renameSync(tmp, file)
+    return 'set'
+  }
+  throw new Error(`${file} kept changing while termbus tried to update it — try again`)
+}
+
+/** What the source Mac trusts for a session's folder. */
+export function sourceTrust(kind: string, cwd: string): string | null {
+  if (kind === 'claude') return claudeTrustedBy(cwd)
+  if (kind === 'codex') return codexTrustedBy(cwd)
+  return null
+}

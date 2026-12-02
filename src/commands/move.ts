@@ -10,6 +10,7 @@ import { agentProcessForTty } from '../core/occupant.js'
 import { parseRemoteJson, relay, runTermbus } from '../core/remote.js'
 import { resolveTarget } from '../core/resolve.js'
 import { activeRunner, remoteContext, seatRegistry } from '../core/seats.js'
+import { sourceTrust } from '../core/trust.js'
 import {
   describePlacement,
   extractPlacement,
@@ -91,6 +92,7 @@ export async function cmdMove(argv: string[]): Promise<void> {
   console.log(`${values['dry-run'] ? 'would move' : 'moving'} ${pane.label} (${proc.kind} ${id.sessionId.slice(0, 8)}, ${id.cwd}) → ${machine}, ${describePlacement(where, machine)}`)
   const { moved } = await carryAgents(ctx, [agent], { failFast: true })
   const m = moved[0]
+  await carryTrust(reg, machine, moved, !!values['dry-run'])
   const open = [
     'open-agent', '--kind', m.kind, '--session', m.sessionId, '--cwd', m.dstCwd, '--command', m.dstCommand,
     ...placementArgs(where),
@@ -213,6 +215,7 @@ export async function restoreOn(
   const { moved, skipped } = await carryAgents(ctx, movable, { failFast: false })
   for (const s of skipped) console.log(`  skip   ${s.agent.kind} ${s.agent.sessionId.slice(0, 8)} ${s.agent.cwd}  (${s.reason})`)
   if (moved.length === 0) throw new TermbusError('nothing could be moved')
+  await carryTrust(reg, machine, moved, !!values['dry-run'])
   const out = generationForSeat(gen, moved, ctx.home, reg.machines[machine].home, reg.self.seat)
   if (values['dry-run']) {
     console.log(`  would add it to ${machine}'s snapshots and restore ${moved.length} agent(s) there`)
@@ -268,4 +271,38 @@ export async function targetPlacement(reg: Registry, machine: string, p: Placeme
   const res = await runTermbus(remoteContext(reg), machine, ['list', '--here', '--json'], { timeoutMs: 15_000 })
   if (res.code !== 0) throw new TermbusError(`could not read ${machine}'s panes to place the session: ${res.stderr.trim().split('\n')[0] ?? ''}`, res.code)
   return resolvePlacement(parseRemoteJson<Pane[]>(machine, res), placement, machine)
+}
+
+/**
+ * Folder trust goes along: a folder the user trusted here (or under a trusted
+ * parent, as Claude Code decides) is marked trusted for the moved session's
+ * folder there, so it does not stop at "Is this a project you trust?". A
+ * folder not trusted here is left untrusted there: the agent will ask.
+ */
+export async function carryTrust(
+  reg: Registry,
+  machine: string,
+  moved: Array<{ kind: string; cwd: string; dstCwd: string }>,
+  dryRun: boolean,
+  log: (l: string) => void = (l) => console.log(l),
+): Promise<void> {
+  const flags: string[] = []
+  for (const m of moved) {
+    const app = m.kind === 'codex' ? 'Codex' : 'Claude'
+    const by = sourceTrust(m.kind, m.cwd)
+    if (!by) {
+      log(`  folder not trusted on ${reg.self.name}: ${app} will ask on ${machine}`)
+      continue
+    }
+    log(`  ${dryRun ? 'carries' : 'carrying'} folder trust (trusted on ${reg.self.name}${by === m.cwd ? '' : ` via ${by}`}) → ${m.dstCwd}`)
+    flags.push(`--${m.kind}`, m.dstCwd)
+  }
+  if (dryRun || flags.length === 0) return
+  try {
+    const r = await runTermbus(remoteContext(reg), machine, ['trust', ...flags, '--json'], { timeoutMs: 20_000 })
+    if (r.code !== 0) throw new Error(r.stderr.trim().split('\n')[0] || `exit ${r.code}`)
+  } catch (e) {
+    // not fatal: the agent asks the trust question there instead
+    log(`  could not carry folder trust to ${machine} (${e instanceof Error ? e.message : String(e)}) — the agent will ask there`)
+  }
 }
