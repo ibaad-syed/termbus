@@ -4,6 +4,7 @@ import { TermbusError } from '../core/errors.js'
 import { occupantForPane } from '../core/occupant.js'
 import { applyOrgOp, loadOrg, updateOrg, type OrgOp } from '../core/org.js'
 import { resolveTarget } from '../core/resolve.js'
+import { ENDPOINT_PREFIX, endpointName, findEndpoint, isEndpointTarget, loadEndpoints } from '../core/endpoints.js'
 import { splitSeatTarget } from '../core/machines.js'
 import { relay, runTermbus } from '../core/remote.js'
 import { explainOldRemote, forwardArgv, remoteContext, seatRegistry } from '../core/seats.js'
@@ -51,8 +52,18 @@ export async function cmdDept(argv: string[]): Promise<void> {
         relay(explainOldRemote(machine, await runTermbus(remoteContext(reg), machine, forwardArgv('dept', [], [sub, name, ...seats.map((x) => x.target)]))))
         return
       }
-      const panes = await detectBackend().listPanes()
-      op = { op: sub, department: name, paneIds: rest.map((t) => resolveTarget(panes, t).id) }
+      // an endpoint joins only by being named (bot:<name>); it must exist here to be added
+      const panes = rest.every(isEndpointTarget) ? [] : await detectBackend().listPanes()
+      op = {
+        op: sub,
+        department: name,
+        paneIds: rest.map((t) => {
+          if (!isEndpointTarget(t)) return resolveTarget(panes, t).id
+          const id = `${ENDPOINT_PREFIX}${endpointName(t)}`
+          if (sub === 'add') findEndpoint(id)
+          return id
+        }),
+      }
       break
     }
     default:
@@ -71,6 +82,10 @@ async function list(json: boolean): Promise<void> {
       name: d.name,
       members: await Promise.all(
         d.members.map(async (id) => {
+          if (isEndpointTarget(id)) {
+            const e = loadEndpoints().find((x) => `${ENDPOINT_PREFIX}${x.name}` === id)
+            return e ? { paneId: id, open: true, label: id, title: e.description ?? e.exec.join(' '), occupant: 'endpoint' } : { paneId: id, open: false }
+          }
           const p = panes.find((x) => x.id === id)
           return p
             ? { paneId: id, open: true, label: p.label, title: p.title, occupant: (await occupantForPane(p)).kind }

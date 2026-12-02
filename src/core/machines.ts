@@ -63,7 +63,7 @@ export function defaultSelfName(host: string = hostname()): string {
   return validSeatName(name) ? name : 'mac'
 }
 
-const RESERVED = new Set(['self', 'hq', 'conductor', 'external', 'all', 'here', 'local'])
+const RESERVED = new Set(['self', 'hq', 'conductor', 'external', 'all', 'here', 'local', 'bot'])
 
 export function validSeatName(name: string): boolean {
   return /^[a-z][a-z0-9-]{0,23}$/.test(name) && !RESERVED.has(name)

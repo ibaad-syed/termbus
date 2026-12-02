@@ -13,6 +13,7 @@ export default defineConfig({
       TERMBUS_MACHINES_FILE: '/nonexistent/termbus-tests/machines.json',
       TERMBUS_MEMORY_FILE: '/nonexistent/termbus-tests/memory.json',
       TERMBUS_ORG_FILE: '/nonexistent/termbus-tests/org.json',
+      TERMBUS_ENDPOINTS_FILE: '/nonexistent/termbus-tests/endpoints.json',
       // tests never act as a seat reached over SSH, even when run over SSH
       SSH_CONNECTION: '',
       TERMBUS_OSA_TIMEOUT_MS: '',

@@ -1,6 +1,8 @@
 import { parseArgs } from 'node:util'
 import { detectBackend } from '../backends/detect.js'
 import { splitSeatTarget } from '../core/machines.js'
+import { isEndpointTarget } from '../core/endpoints.js'
+import { TermbusError } from '../core/errors.js'
 import { relay, runTermbus } from '../core/remote.js'
 import { resolveTarget } from '../core/resolve.js'
 import { explainOldRemote, forwardArgv, remoteContext, seatRegistry } from '../core/seats.js'
@@ -15,6 +17,7 @@ export async function cmdCheck(argv: string[]): Promise<void> {
   if (!target) throw new Error('usage: termbus check <target> [--lines N]')
   const reg = seatRegistry()
   const seat = splitSeatTarget(reg, target)
+  if (isEndpointTarget(seat.target)) throw new TermbusError(`${target} is an endpoint (a program, not a pane): it has no screen to check`, 2)
   if (reg && seat.machine) {
     const flags = values.lines ? ['--lines', values.lines] : []
     relay(explainOldRemote(seat.machine, await runTermbus(remoteContext(reg), seat.machine, forwardArgv('check', flags, [seat.target]))))

@@ -8,9 +8,10 @@ import { occupantForPane } from '../core/occupant.js'
 import { decodeRawEscapes } from '../core/raw.js'
 import { isGroupSpec } from '../core/org.js'
 import { resolveTarget } from '../core/resolve.js'
-import { splitGroupSeats, splitSeatTarget } from '../core/machines.js'
+import { seatLabel, splitGroupSeats, splitSeatTarget } from '../core/machines.js'
+import { ENDPOINT_PREFIX, ENDPOINT_TIMEOUT_MS, findEndpoint, isEndpointTarget, sendToEndpoint } from '../core/endpoints.js'
 import { relay, runTermbus } from '../core/remote.js'
-import { explainOldRemote, forwardArgv, forwardedSender, modeArgs, remoteContext, seatRegistry, SENDER_OPTIONS, senderArgs } from '../core/seats.js'
+import { activeRunner, explainOldRemote, forwardArgv, forwardedSender, modeArgs, remoteContext, seatRegistry, SENDER_OPTIONS, senderArgs } from '../core/seats.js'
 import { deliverAcrossSeats, deliverToMany, printReports } from './broadcast.js'
 
 const USAGE =
@@ -63,10 +64,24 @@ export async function cmdSend(argv: string[]): Promise<void> {
       ...senderArgs(reg, panes.find((p) => p.isSelf)?.label, await detectSenderKind()),
     ]
     const waitMs = values.wait ? (values.timeout ? Number(values.timeout) : 300) * 1000 : 0
+    // an endpoint there may take its full 30 s
     const res = await runTermbus(remoteContext(reg), seat.machine, forwardArgv('send', flags, [seat.target, text]), {
-      timeoutMs: waitMs + 30_000,
+      timeoutMs: (isEndpointTarget(seat.target) ? ENDPOINT_TIMEOUT_MS : waitMs) + 30_000,
     })
     relay(explainOldRemote(seat.machine, res))
+    return
+  }
+  // an endpoint on this Mac (`bot:<name>`): its command runs here, the message on stdin
+  if (!values.json && isEndpointTarget(seat.target) && !seat.target.includes(',')) {
+    if (values.raw || values['no-submit']) throw new TermbusError('--raw/--no-submit are for panes; an endpoint gets the message on stdin')
+    const e = findEndpoint(seat.target)
+    const sender = forwarded ?? {
+      label: seatLabel(reg, (await detectBackend().listPanes().catch(() => [])).find((p) => p.isSelf)?.label ?? 'external'),
+      kind: await detectSenderKind(),
+    }
+    const out = await sendToEndpoint(activeRunner(), e, text, sender)
+    if (out) process.stdout.write(out.endsWith('\n') ? out : `${out}\n`)
+    else console.log(`sent to ${ENDPOINT_PREFIX}${e.name}`)
     return
   }
   // --json (what another seat asks for) reports per recipient, like a group send

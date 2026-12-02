@@ -25,6 +25,8 @@ export interface RunOptions {
   /** hand the terminal to the child (ssh-copy-id typing a password) */
   inherit?: boolean
   cwd?: string
+  /** added to this process's environment */
+  env?: Record<string, string>
 }
 
 export type Runner = (file: string, args: string[], opts?: RunOptions) => Promise<RunResult>
@@ -33,6 +35,7 @@ export const defaultRunner: Runner = (file, args, opts = {}) =>
   new Promise((resolve) => {
     const child = spawn(file, args, {
       cwd: opts.cwd,
+      ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}),
       stdio: opts.inherit ? 'inherit' : ['pipe', 'pipe', 'pipe'],
     })
     let stdout = ''

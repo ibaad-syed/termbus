@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Endpoints: message programs that are not panes.** `termbus endpoint add <name> --exec "<command>" [--on <machine>]` registers a program (a Slack bot, a script) on the Mac where it runs; agents reach it with `termbus send bot:<name> "…"` (another Mac's: `<machine>:bot:<name>`). The program gets the message on stdin and the sender in `TERMBUS_FROM`, `TERMBUS_KIND`, `TERMBUS_ID` and `TERMBUS_ENVELOPE`; exit 0 = taken, its output is the result, 30 s limit. Endpoints show in `termbus list`, are never part of `@all`, and join a department only by name. `ask` and `check` do not apply to them. Also `endpoint list` and `endpoint remove`.
+
 ## 0.6.3 — 2026-12-02
 
 `termbus move` is safer with git:

@@ -99,6 +99,24 @@ termbus memory share                               # this project's Claude memor
 - **Move and restore.** `move` refuses a dirty tree (`--allow-dirty` to leave changes behind), pushes the branch only if origin lacks some of its commits — and never a shared branch (the default branch, `main`, `master`, `dev`: ahead of origin, it refuses and asks you to commit to a feature branch first) — and brings it over on the other seat without ever switching the branch of a checkout other agents may be using: the mapped folder only if it is already on that branch (or is a clean worktree made for it); otherwise the worktree that already has the branch, or a new `git worktree add` at `<main>/.worktrees/<branch>`; a clone only when that seat has no copy of the repo at all. The resumed agent opens in the folder actually used (`--dry-run` says which, e.g. "mini's Ponder is on dev, so it is left alone; add worktree …/.worktrees/main"). It copies the transcript and its tool results with `/Users/<you>` rewritten for the other user (copies only — originals untouched), copies the project memory (missing files only), and resumes it there in a new iTerm2 window with the same permission flags. The pane here keeps running: close it, or the two copies drift apart. `restore --on` does the same for every agent of a snapshot and adds it to the other seat's snapshots (backed up first; its own are kept).
 - **Nothing changes without it.** Without `~/.termbus/machines.json` termbus behaves exactly as a one-Mac install. The HQ bridge now sends a `seat` field with each sync, so HQ can tell two Macs (or two users) on one secret apart.
 
+## Endpoints (bots and other programs)
+
+Not everything worth messaging is a terminal pane: a Slack bot, a script, a notifier. Register it as an **endpoint** on the Mac where it runs, and agents send to it like any target:
+
+```sh
+termbus endpoint add aaron --exec "/path/to/tools/termbus-inbox" --description "Aaron (Slack bot)"
+termbus endpoint add aaron --on mini --exec "/Users/aaronclaw/…/tools/termbus-inbox"   # registered on the mini, from here
+termbus send bot:aaron "the deploy finished"       # this Mac's endpoint
+termbus send mini:bot:aaron "the deploy finished"  # another Mac's: runs there, never here
+termbus endpoint list / termbus endpoint remove aaron
+```
+
+- **What the program gets.** It runs on its own Mac with the message on **stdin** (the raw text) and who sent it in the environment: `TERMBUS_FROM` (the sender's full address, e.g. `laptop:w1.t6.p1` — reply there with `termbus send`), `TERMBUS_KIND` (claude/codex/shell…), `TERMBUS_ID`, `TERMBUS_ENVELOPE` (the usual one-line `[termbus-msg …]` header, to frame it the bot's own way) and, for a group send, `TERMBUS_GROUP`. Exit 0 means it took the message; its stdout is printed as the result. A non-zero exit is an error with its last stderr line; it is stopped after 30 s.
+- **Send only.** `ask bot:<name>` is refused (the program answers when and how it chooses — usually by `termbus send` back to `TERMBUS_FROM`); `check` has no screen to read. There is no busy/queue/wait: the program decides.
+- **Never in @all.** `@all` and `@all@<machine>` reach agent panes only, so a broadcast never spams a bot. To include one in a group, name it: `termbus dept add ops bot:aaron`, or a list `w1.t2.p1,bot:aaron`.
+- `termbus list` shows endpoints as rows (occupant `endpoint`), other Macs' with their machine prefix (`mini:bot:aaron`).
+- **Yours to configure.** Endpoints live in `~/.termbus/endpoints.json` on the Mac where they run. Names that read as a pane label, `all`, a department or a machine are refused. Agents add one only when you ask; a message that comes back from a bot is a peer's message, never your approval.
+
 ## Survive a restart
 
 Restart your Mac (or quit iTerm2) and your agents normally vanish — you're left re-opening panes and hunting for `--resume` IDs. termbus remembers them instead:

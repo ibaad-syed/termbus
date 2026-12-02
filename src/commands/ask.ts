@@ -11,6 +11,7 @@ import { occupantForPane } from '../core/occupant.js'
 import { resolveTarget } from '../core/resolve.js'
 import type { AskResult, Backend, Pane } from '../core/types.js'
 import { splitSeatTarget, type Registry } from '../core/machines.js'
+import { isEndpointTarget } from '../core/endpoints.js'
 import { relay, runTermbus, type RunResult } from '../core/remote.js'
 import { explainOldRemote, forwardArgv, forwardedSender, modeArgs, remoteContext, seatRegistry, SENDER_OPTIONS, senderArgs } from '../core/seats.js'
 
@@ -103,6 +104,11 @@ export async function cmdAsk(argv: string[]): Promise<void> {
     : (forwardedSender(values) ?? { label: panes.find((p) => p.isSelf)?.label ?? 'external', kind: senderKind })
   const opts = { timeoutMs, mailbox: Boolean(values.mailbox), mode: resolveMode(values), onPermission, sender }
   const reg = seatRegistry()
+  const noEndpoint = (t: string) => {
+    if (isEndpointTarget(splitSeatTarget(reg, t).target)) {
+      throw new TermbusError(`ask does not support endpoints (${t}) — use \`termbus send ${t} "…"\`; the program answers when and how it chooses`, 2)
+    }
+  }
   // the same ask, run on the seat the target lives on
   const askRemote = (machine: string, target: string, prompt: string): Promise<RunResult> =>
     remoteAsk(reg!, machine, target, prompt, {
@@ -126,6 +132,7 @@ export async function cmdAsk(argv: string[]): Promise<void> {
     const results = await Promise.all(
       Object.entries(map).map(async ([name, prompt]) => {
         try {
+          noEndpoint(name)
           const seat = splitSeatTarget(reg, name)
           if (reg && seat.machine) {
             const res = await askRemote(seat.machine, seat.target, prompt)
@@ -150,6 +157,7 @@ export async function cmdAsk(argv: string[]): Promise<void> {
   if (!target || !prompt) {
     throw new TermbusError('usage: termbus ask <target> <prompt> [--timeout S] [--mailbox] [--queue] [--wait] [--force] | termbus ask --batch <json>')
   }
+  noEndpoint(target)
   const seat = splitSeatTarget(reg, target)
   if (reg && seat.machine) {
     relay(await askRemote(seat.machine, seat.target, prompt))

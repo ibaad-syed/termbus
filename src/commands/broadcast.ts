@@ -3,9 +3,10 @@ import { detectBackend } from '../backends/detect.js'
 import { defaultClock } from '../core/ask.js'
 import { ensureDeliverable, isAgentKind, paneState, resolveMode, type DeliveryMode } from '../core/delivery.js'
 import { buildEnvelope, detectSenderKind, envelopeId, type Sender } from '../core/envelope.js'
-import { splitGroupSeats, type Registry } from '../core/machines.js'
+import { seatLabel, splitGroupSeats, type Registry } from '../core/machines.js'
+import { ENDPOINT_PREFIX, endpointName, findEndpoint, isEndpointTarget, sendToEndpoint } from '../core/endpoints.js'
 import { parseRemoteJson, runTermbus } from '../core/remote.js'
-import { explainOldRemote, forwardArgv, forwardedSender, modeArgs, remoteContext, seatRegistry, SENDER_OPTIONS, senderArgs } from '../core/seats.js'
+import { activeRunner, explainOldRemote, forwardArgv, forwardedSender, modeArgs, remoteContext, seatRegistry, SENDER_OPTIONS, senderArgs } from '../core/seats.js'
 import { TermbusError } from '../core/errors.js'
 import { occupantForPane } from '../core/occupant.js'
 import { loadOrg, resolveGroupTargets } from '../core/org.js'
@@ -46,8 +47,15 @@ export async function deliverToMany(
   const occ = new Map<string, Occupant>()
   await Promise.all(panes.map(async (p) => occ.set(p.id, await occupantForPane(p))))
   const isAgent = (p: Pane) => isAgentKind(occ.get(p.id)?.kind ?? 'unknown')
-  const { panes: targets, group, missing } = resolveGroupTargets(panes, loadOrg(), spec, isAgent)
-  if (targets.length === 0 && missing.length === 0) throw new TermbusError(`no agents matched "${spec}"`)
+  // endpoints (`bot:<name>`) are only ever named: listed, or a department member — never part of @all
+  const parts = spec.split(',').map((x) => x.trim()).filter(Boolean)
+  const named = parts.filter(isEndpointTarget).map((x) => `${ENDPOINT_PREFIX}${endpointName(x)}`)
+  const paneSpec = parts.filter((x) => !isEndpointTarget(x)).join(',')
+  const resolved = paneSpec ? resolveGroupTargets(panes, loadOrg(), paneSpec, isAgent) : { panes: [] as Pane[], group: null, missing: [] as string[] }
+  const { panes: targets, group } = resolved
+  const endpointIds = [...new Set([...named, ...resolved.missing.filter(isEndpointTarget)])]
+  const missing = resolved.missing.filter((m) => !isEndpointTarget(m))
+  if (targets.length === 0 && missing.length === 0 && endpointIds.length === 0) throw new TermbusError(`no agents matched "${spec}"`)
   const sender: Sender = opts.sender ?? { label: panes.find((p) => p.isSelf)?.label ?? 'external', kind: await detectSenderKind() }
   const prefix = groupPrefix(group, targets.length)
   const reports: DeliveryReport[] = []
@@ -84,6 +92,22 @@ export async function deliverToMany(
       reports.push({ pane, result: outcome === 'queued' ? 'queued' : 'sent' })
     } catch (e) {
       reports.push({ pane, result: 'skipped', reason: e instanceof Error ? e.message.split('\n')[0] : String(e) })
+    }
+  }
+  if (endpointIds.length > 0) {
+    // an endpoint hears who sent it with this seat's name in front (it may answer from anywhere)
+    const reg = seatRegistry()
+    const eSender: Sender = opts.sender ?? { ...sender, label: reg && !sender.label.includes(':') ? seatLabel(reg, sender.label) : sender.label }
+    for (const id of endpointIds) {
+      let title = ''
+      try {
+        const e = findEndpoint(id)
+        title = e.description ?? ''
+        await sendToEndpoint(activeRunner(), e, text, eSender, { group })
+        reports.push({ pane: { label: id, title }, result: 'sent' })
+      } catch (err) {
+        reports.push({ pane: { label: id, title }, result: 'skipped', reason: err instanceof Error ? err.message.split('\n')[0] : String(err) })
+      }
     }
   }
   return { reports, missing, group }

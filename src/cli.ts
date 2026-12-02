@@ -18,6 +18,7 @@ Usage:
   termbus restore --on <machine>           reopen a snapshot's agents on another Mac
   termbus machine add <name> <ssh-target>  connect another Mac (or another user on this one); also list/remove/name
   termbus move <pane> <machine>            continue a claude/codex conversation on another Mac (branch, transcript, memory)
+  termbus endpoint add <name> --exec "<cmd>" [--on <machine>]   message a program (a bot) as bot:<name>; also list/remove
   termbus memory share [path|--global]     share a project's Claude memory with your other Macs (status/sync/unshare)
   termbus snapshot [--uninstall]           agents are remembered automatically; this saves now (or turns it off)
   termbus update                           install the latest termbus and restart its background services (also: --update)
@@ -41,6 +42,7 @@ preliminary); more types go in ~/.termbus/agents.json — see the README.
 
 Targets: session id, label (w1.t2.p1), tty (ttys009), title substring, or "self".
 Another Mac: <machine>:<target> (mini:w1.t2.p1). Unprefixed = this Mac.
+Endpoints (programs, not panes): bot:<name>, mini:bot:<name> — send only; never part of @all.
 Groups (send/broadcast): @<department>, @all (every agent but you), or a,b,c;
 on another Mac: @all@mini, @api@mini; everywhere: @all@*.
 Never re-send after a timeout — use \`termbus check\` and keep waiting.`
@@ -70,6 +72,9 @@ async function main(): Promise<void> {
       return (await import('./commands/mark.js')).cmdMark(rest)
     case 'unmark':
       return (await import('./commands/mark.js')).cmdUnmark(rest)
+    case 'endpoint':
+    case 'endpoints':
+      return (await import('./commands/endpoint.js')).cmdEndpoint(rest)
     case 'machine':
     case 'machines':
       return (await import('./commands/machine.js')).cmdMachine(rest)

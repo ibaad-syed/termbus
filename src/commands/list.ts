@@ -9,6 +9,7 @@ import { parseRemoteJson, runTermbus, type RemoteContext } from '../core/remote.
 import { activeRunner, explainOldRemote, remoteContext, seatRegistry } from '../core/seats.js'
 import { MachineTimeoutError, sshRun } from '../core/remote.js'
 import { TermbusError } from '../core/errors.js'
+import { endpointRow, loadEndpoints } from '../core/endpoints.js'
 import { classifyRemoteFailure, consoleUser, itermRunning, seatStatusText } from '../machine/automation.js'
 
 export interface ListedPane {
@@ -89,7 +90,12 @@ export async function cmdList(argv: string[]): Promise<void> {
   const localPanes = async () => {
     const panes = await backend.listPanes()
     const org = loadOrg()
-    return Promise.all(
+    // endpoints on this Mac (bot:<name>) list like panes: occupant "endpoint", no state
+    const endpoints = loadEndpoints().map((e) => {
+      const row = endpointRow(e)
+      return { ...row, department: departmentOf(org, row.id)?.name ?? null }
+    })
+    return [...(await Promise.all(
       panes.map(async (p) => {
         const occ = await occupantForPane(p)
         let state: AgentScreenState | null = null
@@ -102,7 +108,7 @@ export async function cmdList(argv: string[]): Promise<void> {
         }
         return { ...p, occupant: occ.kind, marked: occ.marked === true, occupantCommand: occ.command, state, busy: state === 'busy', department: departmentOf(org, p.id)?.name ?? null }
       }),
-    )
+    )), ...endpoints]
   }
   if (reg && remote) {
     // this seat failing (iTerm2 blocked, closed…) is one status row like any other seat's: the rest still list
