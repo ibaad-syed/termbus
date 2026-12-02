@@ -27,7 +27,7 @@ export interface ListedPane {
   [k: string]: unknown
 }
 
-export type SeatStatus = 'offline' | 'waiting' | 'denied' | 'not-running' | 'no-console' | 'error'
+export type SeatStatus = 'offline' | 'error' | import('../machine/automation.js').SeatProblem
 
 export type SeatListing =
   | { machine: string; panes: ListedPane[] }

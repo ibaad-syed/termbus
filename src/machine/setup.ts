@@ -15,10 +15,29 @@ import {
 } from '../core/machines.js'
 import { controlDir, runTermbus, sshOptions, type RunResult, type Runner } from '../core/remote.js'
 import { shellQuote } from '../restore/resume-command.js'
+import { RESTART_SERVICES_BY_SIGNAL } from '../core/launchd.js'
 import { ALLOW_HOWTO, describeAutomation, type AutomationResult } from './automation.js'
+import { ALLOW_SERVICE_HOWTO } from '../service/server.js'
 
 /** How long `machine add` waits for a person to click Allow on macOS's Automation prompt. */
 export const AUTOMATION_WAIT_S = 90
+/** A first look: an allowed service answers at once; only a waiting one needs the person. */
+export const QUICK_CHECK_S = 5
+
+/** Is the termbus service up on `name` (it may be restarting after an install)? Polls ~20 s. */
+async function waitForService(deps: SetupDeps, ctx: { reg: Registry; run: Runner; controlDir: string }, name: string): Promise<boolean> {
+  for (let i = 0; i < 10; i++) {
+    const r = await runTermbus(ctx, name, ['machine', 'service', '--json'], { timeoutMs: 15_000 }).catch(() => null)
+    try {
+      if (r && (JSON.parse(r.stdout) as { running?: boolean }).running) return true
+    } catch {
+      // older termbus there: no service to ask
+      return false
+    }
+    await (deps.sleep ?? ((ms: number) => new Promise((res) => setTimeout(res, ms))))(2000)
+  }
+  return false
+}
 
 function parseAutomation(r: RunResult): AutomationResult {
   try {
@@ -56,6 +75,8 @@ export interface SetupDeps {
   packageRoot: string
   /** is something listening on 127.0.0.1:22 (Remote Login on this Mac) */
   probeSsh: () => Promise<boolean>
+  /** waits between polls (tests: none) */
+  sleep?: (ms: number) => Promise<void>
 }
 
 export interface AddOptions {
@@ -348,27 +369,61 @@ export async function addMachine(deps: SetupDeps, name: string, target: string, 
     deps.out(`${name} knows this Mac as ${selfName} (${back})`)
   }
 
-  // 7. iTerm2 on the other Mac: macOS asks once, on its screen, before SSH may drive it
-  deps.out(`On ${name}'s screen, click Allow on "sshd-keygen-wrapper wants to control iTerm2" (once). If it was dismissed: ${ALLOW_HOWTO}. Waiting up to ${AUTOMATION_WAIT_S}s…`)
-  const auto = await runTermbus(ctx, name, ['machine', 'automation', '--json', '--wait', String(AUTOMATION_WAIT_S)], {
-    timeoutMs: (AUTOMATION_WAIT_S + 15) * 1000,
-  }).catch((e: unknown) => ({ code: 1, stdout: '', stderr: e instanceof Error ? e.message : String(e) }))
-  deps.out(describeAutomation(name, parseAutomation(auto)))
+  // 7. iTerm2 on the other Mac. Commands reached over SSH hand their iTerm2
+  // calls to the termbus service there (the program macOS lets drive iTerm2),
+  // so the only question is whether that service is running and allowed.
+  const svc = await waitForService(deps, ctx, name)
+  if (!svc) deps.out(`termbus service not running on ${name} — start it there with \`termbus snapshot --install\` (in a terminal on that Mac)`)
+  const check = async (waitS: number): Promise<AutomationResult> =>
+    parseAutomation(
+      await runTermbus(ctx, name, ['machine', 'automation', '--json', '--wait', String(waitS)], { timeoutMs: (waitS + 15) * 1000 }).catch(
+        (e: unknown) => ({ code: 1, stdout: '', stderr: e instanceof Error ? e.message : String(e) }),
+      ),
+    )
+  let auto = await check(QUICK_CHECK_S)
+  if (auto.status === 'waiting') {
+    deps.out(
+      auto.via === 'service'
+        ? `On ${name}'s screen, click Allow on '"node" wants to control iTerm2' (once — that is the termbus service, not SSH). If it was dismissed: ${ALLOW_SERVICE_HOWTO}. Waiting up to ${AUTOMATION_WAIT_S}s…`
+        : `On ${name}'s screen, click Allow on "sshd-keygen-wrapper wants to control iTerm2" (once). If it was dismissed: ${ALLOW_HOWTO}. Waiting up to ${AUTOMATION_WAIT_S}s…`,
+    )
+    auto = await check(AUTOMATION_WAIT_S)
+  }
+  deps.out(describeAutomation(name, auto))
 
   // 8. both directions (the way back accepts this Mac's host key on first contact)
   deps.out(`check ${selfName} → ${name}: ok`)
-  if (sshHere) {
-    deps.out(`On THIS Mac's screen, click Allow on "sshd-keygen-wrapper wants to control iTerm2" if macOS asks (it is ${name} reaching back). Waiting up to ${AUTOMATION_WAIT_S}s…`)
+  const pingBack = async (waitS: number) =>
+    runTermbus(
+      ctx,
+      name,
+      ['machine', 'ping', selfName, '--json', '--accept-new', ...(sshHere ? ['--automation-wait', String(waitS)] : [])],
+      { timeoutMs: (sshHere ? waitS + 60 : 40) * 1000 },
+    ).catch((e: unknown) => ({ code: 1, stdout: '', stderr: e instanceof Error ? e.message : String(e) }))
+  type Ping = { ok: boolean; error?: string; hostKey?: string; automation?: AutomationResult }
+  const read = (r: RunResult): Ping | null => {
+    try {
+      return JSON.parse(r.stdout) as Ping
+    } catch {
+      return null
+    }
   }
-  const ping = await runTermbus(
-    ctx,
-    name,
-    ['machine', 'ping', selfName, '--json', '--accept-new', ...(sshHere ? ['--automation-wait', String(AUTOMATION_WAIT_S)] : [])],
-    { timeoutMs: (sshHere ? AUTOMATION_WAIT_S + 60 : 40) * 1000 },
-  ).catch((e: unknown) => ({ code: 1, stdout: '', stderr: e instanceof Error ? e.message : String(e) }))
+  let ping = await pingBack(QUICK_CHECK_S)
+  let j = read(ping)
+  if (j?.ok && j.automation?.status === 'waiting') {
+    if (j.hostKey) deps.out(`${name} accepted this Mac's host key on first contact: ${j.hostKey}`)
+    deps.out(
+      j.automation.via === 'service'
+        ? `On THIS Mac's screen, click Allow on '"node" wants to control iTerm2' (once — the termbus service here, for ${name} reaching back). Waiting up to ${AUTOMATION_WAIT_S}s…`
+        : `On THIS Mac's screen, click Allow on "sshd-keygen-wrapper wants to control iTerm2" (it is ${name} reaching back). Waiting up to ${AUTOMATION_WAIT_S}s…`,
+    )
+    const first = j.hostKey
+    ping = await pingBack(AUTOMATION_WAIT_S)
+    j = read(ping)
+    if (j && first) j.hostKey = undefined // already said
+  }
   let backOk = false
-  try {
-    const j = JSON.parse(ping.stdout) as { ok: boolean; error?: string; hostKey?: string; automation?: AutomationResult }
+  if (j) {
     backOk = j.ok
     if (j.hostKey) deps.out(`${name} accepted this Mac's host key on first contact: ${j.hostKey}`)
     const err = j.error && /Host key verification failed|IDENTIFICATION HAS CHANGED/.test(j.error)
@@ -376,7 +431,7 @@ export async function addMachine(deps: SetupDeps, name: string, target: string, 
       : j.error
     deps.out(`check ${name} → ${selfName}: ${j.ok ? 'ok' : `FAILED — ${err}`}`)
     if (j.automation) deps.out(describeAutomation(selfName, j.automation))
-  } catch {
+  } else {
     deps.out(`check ${name} → ${selfName}: FAILED — ${ping.stderr.trim().split('\n')[0] || `exit ${ping.code}`}`)
   }
   if (!backOk && !sshHere) deps.out('  (turn on Remote Login on this Mac, then run `termbus machine add` again to finish the way back)')
@@ -406,11 +461,8 @@ async function installRemote(deps: SetupDeps, target: string, fromLocal: boolean
   deps.out(`installing ${fromLocal ? 'this termbus' : spec} on ${target}…`)
   const r = await ssh(deps, target, `/bin/zsh -ilc ${shellQuote(`npm install -g ${spec}`)} </dev/null`, 10 * 60_000)
   if (r.code !== 0) throw new TermbusError(`npm install on ${target} failed: ${r.stderr.trim().split('\n').slice(-1)[0] ?? ''}`)
-  // its background services should run the new code (best effort: needs that user's GUI session)
-  await ssh(
-    deps,
-    target,
-    'for l in com.termbus.snapshot com.termbus.bridge; do test -f ~/Library/LaunchAgents/$l.plist && launchctl kickstart -k gui/$(id -u)/$l; done; true',
-    30_000,
-  )
+  // its background services should run the new code. Not `launchctl kickstart`
+  // from this SSH session: signal them and let launchd start them itself, so
+  // macOS keeps seeing the service it allowed to control iTerm2
+  await ssh(deps, target, RESTART_SERVICES_BY_SIGNAL, 30_000)
 }

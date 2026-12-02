@@ -1,6 +1,8 @@
 import { TermbusError } from '../core/errors.js'
 import type { Backend } from '../core/types.js'
-import { AppleScriptBackend, selfSessionIdFromEnv } from './applescript.js'
+import { serviceSocketPath } from '../service/protocol.js'
+import { AppleScriptBackend, osaTimeoutMs, selfSessionIdFromEnv } from './applescript.js'
+import { reachedOverSsh, ServiceBackend } from './service.js'
 
 export function detectBackend(env: Record<string, string | undefined> = process.env): Backend {
   // Controlling iTerm2 does not require running inside it: launchd services,
@@ -8,7 +10,13 @@ export function detectBackend(env: Record<string, string | undefined> = process.
   // AppleScript. On macOS, always use it; a missing/blocked iTerm2 surfaces
   // as a clear osascript error. selfSessionId is only for self-pane safety.
   if (process.platform === 'darwin') {
-    return new AppleScriptBackend(selfSessionIdFromEnv(env))
+    const self = selfSessionIdFromEnv(env)
+    if (reachedOverSsh(env)) {
+      // macOS lets this Mac's termbus service drive iTerm2, not sshd: hand the calls to it
+      const timeoutMs = osaTimeoutMs(env) ?? 20_000
+      return new ServiceBackend(serviceSocketPath(env), new AppleScriptBackend(self, undefined, { timeoutMs }), self, timeoutMs)
+    }
+    return new AppleScriptBackend(self)
   }
   throw new TermbusError(
     'unsupported platform — termbus v1 supports iTerm2 on macOS. (tmux/kitty/wezterm backends are on the roadmap; PRs welcome.)',

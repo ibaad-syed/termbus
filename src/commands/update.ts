@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { TermbusError } from '../core/errors.js'
 import { packageRoot } from './install-skill.js'
+import { RESTART_SERVICES_BY_SIGNAL } from '../core/launchd.js'
 
 const execFileP = promisify(execFile)
 
@@ -36,7 +37,13 @@ export async function cmdUpdate(argv: string[] = []): Promise<void> {
     if (skill.status !== 0) problems.push('refreshing the Claude Code skill failed — run `termbus install-skill`')
   }
   const uid = process.getuid?.()
-  for (const label of SERVICES) {
+  if (process.env.SSH_CONNECTION) {
+    // from SSH: let launchd restart them itself (see RESTART_SERVICES_BY_SIGNAL)
+    const r = spawnSync('/bin/sh', ['-c', RESTART_SERVICES_BY_SIGNAL], { stdio: 'inherit' })
+    if (r.status !== 0) problems.push('could not restart the background services — they pick up the update at the next login')
+    else console.log('asked launchd to restart the background services')
+  }
+  for (const label of process.env.SSH_CONNECTION ? [] : SERVICES) {
     if (!existsSync(join(homedir(), 'Library', 'LaunchAgents', `${label}.plist`))) continue
     try {
       await execFileP('launchctl', ['kickstart', '-k', `gui/${uid}/${label}`])

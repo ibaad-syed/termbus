@@ -159,6 +159,8 @@ describe('with machines', () => {
       ['termbus: macOS blocked automation of iTerm2. Fix: …', /permission denied — on mini: System Settings/],
       ['termbus: iTerm2 is not running on this Mac — open it there', /iTerm2 not running/],
       ["termbus: no one is logged in at this Mac's screen", /no one logged in/],
+      ["termbus: the termbus service on this Mac waited 8s for permission to control iTerm2 — …", /needs permission \(termbus service\) — on mini's screen, click Allow on '"node" wants to control iTerm2'/],
+      ['termbus: termbus service not running on this Mac; start it there with `termbus snapshot --install` (in a terminal on that Mac). Then: iTerm2 did not answer within 8s', /termbus service not running on mini — start it there/],
     ] as const) {
       out.length = 0
       answer = () => ({ code: 7, stdout: '', stderr })

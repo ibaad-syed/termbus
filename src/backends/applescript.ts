@@ -351,8 +351,7 @@ export const AUTOMATION_WAIT_MESSAGE = (ms: number) =>
   `iTerm2 did not answer within ${Math.round(ms / 1000)}s — macOS is probably asking on this Mac's screen whether "sshd-keygen-wrapper" may control iTerm2: click Allow (once). ` +
   'If it was dismissed: System Settings → Privacy & Security → Automation → sshd-keygen-wrapper → iTerm2.'
 
-async function osascript(script: string, args: string[]): Promise<string> {
-  const timeout = osaTimeoutMs()
+async function osascript(script: string, args: string[], timeout: number | undefined = osaTimeoutMs()): Promise<string> {
   try {
     const { stdout } = await execFileP('osascript', ['-e', script, ...args], {
       maxBuffer: 10 * 1024 * 1024,
@@ -416,25 +415,30 @@ export function parseListOutput(raw: string, selfSessionId: string | null): Pane
 
 export class AppleScriptBackend implements Backend {
   readonly name = 'applescript'
+  private readonly run: OsaRunner
   constructor(
     private readonly selfSessionId: string | null,
     /** injectable for tests; defaults to the real osascript */
-    private readonly run: OsaRunner = osascript,
-  ) {}
+    run?: OsaRunner,
+    /** a deadline for every osascript (the termbus service sets one per request) */
+    opts: { timeoutMs?: number } = {},
+  ) {
+    this.run = run ?? ((script, args) => osascript(script, args, opts.timeoutMs ?? osaTimeoutMs()))
+  }
 
   async listPanes(): Promise<Pane[]> {
-    const raw = await osascriptRetrying(LIST_SCRIPT, [])
+    const raw = await osascriptRetrying(LIST_SCRIPT, [], 3, this.run)
     return parseListOutput(raw, this.selfSessionId)
   }
 
   async listPanesIfRunning(): Promise<Pane[] | null> {
     // background snapshots walk every tab while panes open and close: retry a walk that lost its place
-    const raw = await osascriptRetrying(LIST_IF_RUNNING_SCRIPT, [])
+    const raw = await osascriptRetrying(LIST_IF_RUNNING_SCRIPT, [], 3, this.run)
     return raw === 'NOT_RUNNING' ? null : parseListOutput(raw, this.selfSessionId)
   }
 
   async readScreen(paneId: string): Promise<string> {
-    return osascriptRetrying(READ_SCRIPT, [paneId])
+    return osascriptRetrying(READ_SCRIPT, [paneId], 3, this.run)
   }
 
   async sendText(paneId: string, text: string, submit: boolean): Promise<void> {
@@ -451,23 +455,23 @@ export class AppleScriptBackend implements Backend {
   }
 
   async setPaneName(paneId: string, name: string): Promise<void> {
-    await osascript(RENAME_SCRIPT, [paneId, name.slice(0, 120)])
+    await this.run(RENAME_SCRIPT, [paneId, name.slice(0, 120)])
   }
 
   async createWindow(opts: CreatePaneOptions = {}): Promise<string> {
-    return osascript(CREATE_WINDOW_SCRIPT, [opts.command ?? '', opts.profile ?? ''])
+    return this.run(CREATE_WINDOW_SCRIPT, [opts.command ?? '', opts.profile ?? ''])
   }
 
   async createTab(nearPaneId: string, opts: CreatePaneOptions = {}): Promise<string> {
-    return osascript(CREATE_TAB_SCRIPT, [opts.command ?? '', opts.profile ?? '', nearPaneId])
+    return this.run(CREATE_TAB_SCRIPT, [opts.command ?? '', opts.profile ?? '', nearPaneId])
   }
 
   async splitPane(paneId: string, opts: CreatePaneOptions & { stacked?: boolean } = {}): Promise<string> {
-    return osascript(SPLIT_SCRIPT, [opts.command ?? '', opts.profile ?? '', paneId, opts.stacked ? 'h' : 'v'])
+    return this.run(SPLIT_SCRIPT, [opts.command ?? '', opts.profile ?? '', paneId, opts.stacked ? 'h' : 'v'])
   }
 
   async tabTitles(): Promise<Array<{ windowIndex: number; tabIndex: number; title: string }> | null> {
-    const raw = await osascriptRetrying(TAB_TITLES_SCRIPT, [])
+    const raw = await osascriptRetrying(TAB_TITLES_SCRIPT, [], 3, this.run)
     return raw.trim() === 'NOT_RUNNING' ? null : parseTabTitlesOutput(raw)
   }
 
@@ -476,7 +480,7 @@ export class AppleScriptBackend implements Backend {
   }
 
   async paneGeometry(): Promise<Map<string, PaneGeometry> | null> {
-    const raw = await osascriptRetrying(GEOMETRY_SCRIPT, [])
+    const raw = await osascriptRetrying(GEOMETRY_SCRIPT, [], 3, this.run)
     return raw === 'NOT_RUNNING' ? null : parseGeometryOutput(raw)
   }
 }

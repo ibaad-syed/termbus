@@ -18,12 +18,15 @@ interface World {
   pingOk: boolean
   seatless: boolean
   hostKey: 'known' | 'new' | 'changed'
-  automation: string
-  backAutomation: string | null
+  /** answers of successive `machine automation` calls on the other Mac (the last repeats) */
+  automation: string[]
+  /** the same for the way back (null: ping carries none) */
+  backAutomation: string[] | null
+  service: 'running' | 'down'
 }
 
 function harness(w: Partial<World> = {}) {
-  const world: World = { keyAuthorized: true, remoteVersion: '0.6.0', tailscale: 'running', sshHere: true, confirmAnswers: true, interactive: true, pingOk: true, seatless: false, hostKey: 'known', automation: 'ok', backAutomation: 'ok', ...w }
+  const world: World = { keyAuthorized: true, remoteVersion: '0.6.0', tailscale: 'running', sshHere: true, confirmAnswers: true, interactive: true, pingOk: true, seatless: false, hostKey: 'known', automation: ['ok'], backAutomation: ['ok'], service: 'running', ...w }
   const home = mkdtempSync(join(tmpdir(), 'tb-setup-'))
   mkdirSync(join(home, '.ssh'), { recursive: true })
   writeFileSync(join(home, '.ssh', 'id_ed25519.pub'), 'ssh-ed25519 AAAAmine me@laptop\n')
@@ -51,7 +54,11 @@ function harness(w: Partial<World> = {}) {
         world.hostKey = 'known'
         return { code: 0, stdout: '', stderr: "Warning: Permanently added 'aaron-mini' (ED25519) to the list of known hosts.\n" }
       }
-      if (cmd.includes(' machine automation ')) return ok(JSON.stringify({ status: world.automation }))
+      if (cmd.includes(' machine service ')) return ok(JSON.stringify(world.service === 'running' ? { running: true, version: '0.6.2' } : { running: false }))
+      if (cmd.includes(' machine automation ')) {
+        const status = world.automation.length > 1 ? world.automation.shift()! : world.automation[0]
+        return ok(JSON.stringify(world.service === 'running' ? { status, via: 'service' } : { status, via: 'ssh', service: 'down' }))
+      }
       if (!world.keyAuthorized) return { code: 255, stdout: '', stderr: 'aaron@mini: Permission denied (publickey,password,keyboard-interactive).' }
       if (cmd === 'true') return ok()
       if (cmd.includes('__TB__')) {
@@ -70,7 +77,7 @@ function harness(w: Partial<World> = {}) {
         return ok(
           JSON.stringify(
             world.pingOk
-              ? { ok: true, seat: 'me@laptop', hostKey: 'laptop.tail1234.ts.net ED25519 SHA256:Back999', ...(world.backAutomation ? { automation: { status: world.backAutomation } } : {}) }
+              ? { ok: true, seat: 'me@laptop', hostKey: 'laptop.tail1234.ts.net ED25519 SHA256:Back999', ...(world.backAutomation ? { automation: { status: world.backAutomation.length > 1 ? world.backAutomation.shift()! : world.backAutomation[0], via: 'service' } } : {}) }
               : { ok: false, error: 'machine "laptop" is offline or unreachable' },
           ),
         )
@@ -95,6 +102,7 @@ function harness(w: Partial<World> = {}) {
     bin: ['/usr/local/bin/node', '/usr/local/lib/node_modules/termbus/dist/cli.js'],
     packageRoot: '/pkg',
     probeSsh: async () => world.sshHere,
+    sleep: async () => {},
   }
   return { deps, calls, out, questions, home, world }
 }
@@ -190,7 +198,7 @@ describe('machine add: host keys and the Automation prompt', () => {
     await addMachine(h.deps, 'mini', 'aaron@mini')
     const ping = h.calls.map((c) => c.args[c.args.length - 1] ?? '').find((c) => c.includes(' machine ping '))!
     expect(ping).toContain('--accept-new')
-    expect(ping).toContain('--automation-wait 90')
+    expect(ping).toContain('--automation-wait 5') // a quick look first
     expect(h.out).toContain("mini accepted this Mac's host key on first contact: laptop.tail1234.ts.net ED25519 SHA256:Back999")
   })
 
@@ -199,15 +207,43 @@ describe('machine add: host keys and the Automation prompt', () => {
     await expect(addMachine(h.deps, 'mini', 'aaron@mini')).rejects.toThrow(/NOT the one this Mac saved[\s\S]*intercepting[\s\S]*ssh-keygen -R mini/)
   })
 
-  it('asks the person to click Allow on the other Mac, then on this one, and reports each', async () => {
-    const h = harness({ automation: 'waiting', backAutomation: 'denied' })
+  it('an allowed service needs nobody: one quick check each way, no prompt text', async () => {
+    const h = harness()
     await addMachine(h.deps, 'mini', 'aaron@mini')
-    expect(h.out.some((l) => l.startsWith(`On mini's screen, click Allow on "sshd-keygen-wrapper wants to control iTerm2" (once)`))).toBe(true)
-    expect(h.out.some((l) => /iTerm2 on mini: still waiting/.test(l))).toBe(true)
-    expect(h.out.some((l) => /On THIS Mac's screen, click Allow/.test(l))).toBe(true)
-    expect(h.out.some((l) => /iTerm2 on macbook-pro: permission DENIED/.test(l))).toBe(true)
-    const auto = h.calls.find((c) => (c.args[c.args.length - 1] ?? '').includes(' machine automation '))!
-    expect(auto.opts?.timeoutMs).toBe(105_000) // its own, longer wait
+    expect(h.out).toContain('iTerm2 on mini: the termbus service may control it')
+    expect(h.out).toContain('iTerm2 on macbook-pro: the termbus service may control it')
+    expect(h.out.some((l) => /click Allow/.test(l))).toBe(false)
+    const autos = h.calls.map((c) => c.args[c.args.length - 1] ?? '').filter((c) => c.includes(' machine automation '))
+    expect(autos).toHaveLength(1)
+    expect(autos[0]).toContain('--wait 5')
+  })
+
+  it('a waiting service: the click is for "node" (the termbus service), not SSH; then it waits 90 s', async () => {
+    const h = harness({ automation: ['waiting', 'ok'], backAutomation: ['waiting', 'denied'] })
+    await addMachine(h.deps, 'mini', 'aaron@mini')
+    expect(h.out.some((l) => l.startsWith(`On mini's screen, click Allow on '"node" wants to control iTerm2' (once — that is the termbus service, not SSH)`))).toBe(true)
+    expect(h.out).toContain('iTerm2 on mini: the termbus service may control it')
+    expect(h.out.some((l) => /On THIS Mac's screen, click Allow on '"node" wants to control iTerm2'/.test(l))).toBe(true)
+    expect(h.out.some((l) => /iTerm2 on macbook-pro: the termbus service is DENIED/.test(l))).toBe(true)
+    const long = h.calls.find((c) => (c.args[c.args.length - 1] ?? '').includes(' machine automation --json --wait 90'))!
+    expect(long.opts?.timeoutMs).toBe(105_000)
+    expect(h.out.filter((l) => l.includes('accepted this Mac')).length).toBe(1) // the fingerprint is said once
+    expect(h.out.some((l) => /sshd-keygen-wrapper/.test(l))).toBe(false)
+  })
+
+  it('no service on the other Mac: says how to start it, and the direct check says so too', async () => {
+    const h = harness({ service: 'down', automation: ['waiting', 'waiting'] })
+    await addMachine(h.deps, 'mini', 'aaron@mini')
+    expect(h.out).toContain('termbus service not running on mini — start it there with `termbus snapshot --install` (in a terminal on that Mac)')
+    expect(h.out.some((l) => /^termbus service not running on mini .*Asked directly instead: iTerm2 on mini: still waiting/.test(l))).toBe(true)
+  })
+
+  it('a remote install restarts its services through launchd (a signal), never kickstart from SSH', async () => {
+    const h = harness({ remoteVersion: '0.5.1' })
+    await addMachine(h.deps, 'mini', 'aaron@mini')
+    const cmds = h.calls.filter((c) => c.file === 'ssh').map((c) => c.args[c.args.length - 1])
+    expect(cmds.some((c) => c.includes('kickstart'))).toBe(false)
+    expect(cmds.some((c) => c.includes('launchctl print gui/$(id -u)/$l') && c.includes('kill "$p"'))).toBe(true)
   })
 
   it('normal runtime ssh stays strict about host keys', async () => {

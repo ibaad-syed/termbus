@@ -127,6 +127,9 @@ export async function cmdSnapshot(argv: string[]): Promise<void> {
     return
   }
   console.log(`snapshotting every ${interval}s → ${snapshotFile()} (Ctrl-C to stop)`)
+  // this process IS the service: its own iTerm2 calls go straight to osascript
+  process.env.TERMBUS_DIRECT = '1'
+  await serveRequests()
   let lastMemorySync = 0
   let memoryEvery = 0 // first round right away
   for (;;) {
@@ -153,5 +156,34 @@ export async function cmdSnapshot(argv: string[]): Promise<void> {
       }
     }
     await defaultClock.sleep(interval * 1000)
+  }
+}
+
+/**
+ * Serve the iTerm2 calls of commands reached over SSH (another seat's
+ * termbus): this launchd job is what macOS lets control iTerm2 here. Never
+ * fatal: snapshots go on without it.
+ */
+async function serveRequests(): Promise<void> {
+  const { callService, serviceSocketPath } = await import('../service/protocol.js')
+  const { defaultServerDeps, startServiceServer } = await import('../service/server.js')
+  const { automationCheck } = await import('../machine/automation.js')
+  const { defaultRunner } = await import('../core/remote.js')
+  const { packageRoot } = await import('./install-skill.js')
+  const { readFileSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const path = serviceSocketPath()
+  try {
+    // another service already answers here (a second `snapshot --watch`): leave it be
+    const other = (await callService(path, 'ping', {}, { connectMs: 500, replyMs: 3000 }).catch(() => null)) as { pid?: number } | null
+    if (other) {
+      console.error(`termbus service: another one (pid ${other.pid ?? '?'}) already answers on ${path}; not serving here`)
+      return
+    }
+    const version = (JSON.parse(readFileSync(join(packageRoot(), 'package.json'), 'utf8')) as { version: string }).version
+    await startServiceServer(path, defaultServerDeps(version, (waitMs) => automationCheck(defaultRunner, waitMs)))
+    console.log(`termbus service: serving iTerm2 calls for other Macs on ${path}`)
+  } catch (err) {
+    console.error(`termbus service: could not serve on ${path}: ${err instanceof Error ? err.message : String(err)}`)
   }
 }

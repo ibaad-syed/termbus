@@ -20,7 +20,7 @@ import {
 import { controlDir, runTermbus, sshOptions } from '../core/remote.js'
 import { activeRunner, remoteContext } from '../core/seats.js'
 import { addMachine, hostKeyFingerprint, type SetupDeps } from '../machine/setup.js'
-import { automationCheck, describeAutomation, type AutomationResult } from '../machine/automation.js'
+import { automationCheck, automationThroughService, describeAutomation, type AutomationResult } from '../machine/automation.js'
 import { packageRoot } from './install-skill.js'
 
 const USAGE = `usage: termbus machine <command>
@@ -204,9 +204,19 @@ export async function cmdMachine(argv: string[]): Promise<void> {
       console.log(JSON.stringify(await pingSeat(reg, a, { acceptNew: !!values['accept-new'], automationWaitS: Number(values['automation-wait']) || 0 })))
       return
     }
+    case 'service': {
+      // is this Mac's termbus service answering (it serves the iTerm2 calls of other Macs)?
+      const { callService, serviceSocketPath } = await import('../service/protocol.js')
+      const r = (await callService(serviceSocketPath(), 'ping', {}, { connectMs: 1000, replyMs: 5000 }).catch(() => null)) as { version?: string; pid?: number } | null
+      console.log(JSON.stringify(r ? { running: true, version: r.version, pid: r.pid } : { running: false }))
+      return
+    }
     case 'automation': {
       // can termbus, reached over SSH, drive iTerm2 here? (waits for the person to click Allow)
-      const r = await automationCheck(activeRunner(), (Number(values.wait) || 0) * 1000 || 5000)
+      const waitMs = (Number(values.wait) || 0) * 1000 || 5000
+      const { serviceSocketPath } = await import('../service/protocol.js')
+      // through this Mac's termbus service first: that is what macOS lets drive iTerm2
+      const r = await automationThroughService(serviceSocketPath(), waitMs, () => automationCheck(activeRunner(), waitMs))
       console.log(values.json ? JSON.stringify(r) : describeAutomation(seatInfo().name ?? 'this Mac', r))
       return
     }

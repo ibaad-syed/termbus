@@ -13,6 +13,33 @@ export type AutomationStatus = 'ok' | 'waiting' | 'denied' | 'not-running' | 'no
 export interface AutomationResult {
   status: AutomationStatus
   detail?: string
+  /** who asked iTerm2: the termbus service (the normal way), or this SSH session (service down) */
+  via?: 'service' | 'ssh'
+  /** the service could not be reached */
+  service?: 'down'
+}
+
+const SERVICE_HOWTO = 'System Settings → Privacy & Security → Automation → node → iTerm2'
+const START_SERVICE = '`termbus snapshot --install` (in a terminal on that Mac)'
+
+/**
+ * The check as a command reached over SSH runs it: through this Mac's termbus
+ * service, which is what macOS lets drive iTerm2; directly only when the
+ * service is not there (and then it says so).
+ */
+export async function automationThroughService(
+  socketPath: string,
+  waitMs: number,
+  direct: () => Promise<AutomationResult>,
+): Promise<AutomationResult> {
+  const { callService, ServiceUnavailableError } = await import('../service/protocol.js')
+  try {
+    const r = (await callService(socketPath, 'automation', { waitMs }, { timeoutMs: waitMs, replyMs: waitMs + 15_000 })) as AutomationResult
+    return { ...r, via: 'service' }
+  } catch (e) {
+    if (e instanceof ServiceUnavailableError) return { ...(await direct()), via: 'ssh', service: 'down' }
+    return { status: 'error', detail: e instanceof Error ? e.message.split('\n')[0] : String(e), via: 'service' }
+  }
 }
 
 /** Who is at the screen: `root` means the login window (no one logged in). */
@@ -42,6 +69,23 @@ export const ALLOW_HOWTO = 'System Settings → Privacy & Security → Automatio
 
 /** One line for a person, about the Mac called `name`. */
 export function describeAutomation(name: string, r: AutomationResult): string {
+  if (r.via === 'service') {
+    switch (r.status) {
+      case 'ok':
+        return `iTerm2 on ${name}: the termbus service may control it`
+      case 'waiting':
+        return `iTerm2 on ${name}: still waiting — on ${name}'s screen, click Allow on '"node" wants to control iTerm2' (once; that is the termbus service, not SSH), or turn it on in ${SERVICE_HOWTO}`
+      case 'denied':
+        return `iTerm2 on ${name}: the termbus service is DENIED — turn it on in ${SERVICE_HOWTO} (on ${name})`
+      default:
+        break // not running / no one logged in / errors read the same either way
+    }
+  }
+  const lead = r.service === 'down' ? `termbus service not running on ${name} — start it there with ${START_SERVICE}. Asked directly instead: ` : ''
+  return lead + describeDirect(name, r)
+}
+
+function describeDirect(name: string, r: AutomationResult): string {
   switch (r.status) {
     case 'ok':
       return `iTerm2 on ${name}: termbus may control it`
@@ -59,7 +103,12 @@ export function describeAutomation(name: string, r: AutomationResult): string {
 }
 
 /** What a failed remote `list`/`check` said, as a seat status (null: nothing iTerm-specific). */
-export function classifyRemoteFailure(stderr: string): Exclude<AutomationStatus, 'ok' | 'error'> | null {
+export type SeatProblem = Exclude<AutomationStatus, 'ok' | 'error'> | 'service-waiting' | 'service-denied' | 'service-down'
+
+export function classifyRemoteFailure(stderr: string): SeatProblem | null {
+  if (/termbus service not running/.test(stderr)) return 'service-down'
+  if (/termbus service on this Mac waited/.test(stderr)) return 'service-waiting'
+  if (/termbus service on this Mac is not allowed/.test(stderr)) return 'service-denied'
   if (/did not answer within|sshd-keygen-wrapper/.test(stderr)) return 'waiting'
   if (/blocked automation|-1743/.test(stderr)) return 'denied'
   if (/iTerm2 is not running|iTerm2 is not available/.test(stderr)) return 'not-running'
@@ -68,8 +117,14 @@ export function classifyRemoteFailure(stderr: string): Exclude<AutomationStatus,
 }
 
 /** The status column of `list` for another seat. */
-export function seatStatusText(name: string, s: Exclude<AutomationStatus, 'ok' | 'error'>): string {
+export function seatStatusText(name: string, s: SeatProblem): string {
   switch (s) {
+    case 'service-waiting':
+      return `needs permission (termbus service) — on ${name}'s screen, click Allow on '"node" wants to control iTerm2' (Automation → node → iTerm2)`
+    case 'service-denied':
+      return `permission denied (termbus service) — on ${name}: ${SERVICE_HOWTO}`
+    case 'service-down':
+      return `termbus service not running on ${name} — start it there with ${START_SERVICE}`
     case 'waiting':
       return `needs permission — click Allow on ${name}'s screen (Automation → iTerm2)`
     case 'denied':
