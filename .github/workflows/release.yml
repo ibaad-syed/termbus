@@ -13,7 +13,10 @@ permissions:
 
 jobs:
   publish:
-    runs-on: macos-latest
+    # Linux: the suite passes there (ci-linux.yml) and hosted macOS runners were
+    # not available for v0.6.3. Trusted publishing is bound to this file name,
+    # not to the runner.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4

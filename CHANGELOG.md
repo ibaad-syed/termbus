@@ -11,6 +11,8 @@
 
 ## 0.6.3 — 2026-12-02
 
+Tagged, never published to npm (CI runner unavailable); its changes ship in 0.6.4.
+
 `termbus move` is safer with git:
 
 - **A git worktree stays a worktree.** Moving an agent that works in a linked worktree no longer clones the whole repo on the other Mac. termbus uses the worktree there that already has the branch, or adds one with `git worktree add` from that Mac's main checkout. It clones only when that Mac has no copy of the repo at all.
