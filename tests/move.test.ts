@@ -68,18 +68,46 @@ describe('transcripts', () => {
 describe('carryAgents', () => {
   const reg: Registry = { v: 1, self: { name: 'laptop', seat: 'al@laptop' }, machines: { mini: { ssh: 'bo@mini', home: '/Users/bo' } } }
 
-  function setup(opts: { dirty?: boolean; remoteHas?: 'none' | 'same' | 'other' } = {}) {
+  interface Target {
+    /** folders on the target that are git checkouts (path → its toplevel) */
+    checkouts: Record<string, string>
+    /** `git worktree list --porcelain` of the main checkout */
+    worktrees?: string
+    localBranch?: boolean
+    dirty?: string[]
+  }
+
+  function setup(
+    opts: {
+      dirty?: boolean
+      remoteHas?: 'none' | 'same' | 'other'
+      /** the source is a linked worktree of <h>/code/x at <h>/code/x/.worktrees/feat */
+      worktree?: boolean
+      /** the agent runs in this subfolder of the repo */
+      sub?: string
+      target?: (h: string) => Target
+    } = {},
+  ) {
     const h = home()
     const claudeRoot = join(h, '.claude')
-    const cwd = `${h}/code/x`
-    put(join(claudeRoot, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'), `${SID}.jsonl`), '{}\n')
+    const mainTop = `${h}/code/x`
+    const top = opts.worktree ? `${mainTop}/.worktrees/feat` : mainTop
+    const cwd = opts.sub ? `${top}/${opts.sub}` : top
+    put(join(claudeRoot, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'), `${SID}.jsonl`), `${JSON.stringify({ cwd })}\n`)
     put(join(claudeRoot, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'), 'memory', 'MEMORY.md'), '- x')
+    const dst = (p: string) => `/Users/bo${p.slice(h.length)}`
+    const target: Target = opts.target ? opts.target(h) : { checkouts: { [dst(top)]: dst(top) } }
     const calls: string[] = []
+    const staged: Record<string, string> = {}
     const run: Runner = async (file, args) => {
       const line = [file, ...args].join(' ')
       calls.push(line)
       if (file === 'git') {
-        if (args.includes('--show-toplevel')) return { code: 0, stdout: `${cwd}\n`, stderr: '' }
+        if (args.includes('--show-toplevel')) return { code: 0, stdout: `${top}\n`, stderr: '' }
+        if (args.includes('--git-common-dir')) {
+          const gitDir = opts.worktree ? `${mainTop}/.git/worktrees/feat` : `${mainTop}/.git`
+          return { code: 0, stdout: `${gitDir}\n${mainTop}/.git\n`, stderr: '' }
+        }
         if (args.includes('--abbrev-ref')) return { code: 0, stdout: 'feat/x\n', stderr: '' }
         if (args.includes('get-url')) return { code: 0, stdout: 'git@github.com:o/x.git\n', stderr: '' }
         if (args.includes('--porcelain')) return { code: 0, stdout: opts.dirty ? ' M a.ts\n' : '', stderr: '' }
@@ -88,16 +116,129 @@ describe('carryAgents', () => {
       if (file === 'ssh') {
         const cmd = args[args.length - 1]
         if (cmd.includes('shasum')) return { code: 0, stdout: opts.remoteHas === 'other' ? 'abc\n' : 'none\n', stderr: '' }
-        if (cmd.includes('/.git') && cmd.startsWith('test -d')) return { code: 0, stdout: 'yes\n', stderr: '' }
+        const probe = cmd.match(/^if \[ -e (\S+) \]; then t=\$\(git -C/)
+        if (probe) {
+          const p = probe[1].replace(/^'|'$/g, '')
+          return { code: 0, stdout: target.checkouts[p] ? `GIT ${target.checkouts[p]}\n` : 'MISSING\n', stderr: '' }
+        }
+        if (cmd.endsWith('worktree list --porcelain')) return { code: 0, stdout: target.worktrees ?? '', stderr: '' }
+        if (cmd.includes('show-ref --verify')) return { code: 0, stdout: target.localBranch ? 'yes\n' : 'no\n', stderr: '' }
+        const st = cmd.match(/^git -C (\S+) status --porcelain$/)
+        if (st) return { code: 0, stdout: target.dirty?.includes(st[1]) ? ' M y\n' : '', stderr: '' }
         return { code: 0, stdout: '', stderr: '' }
       }
-      if (file === 'rsync') return { code: 0, stdout: '', stderr: '' }
+      if (file === 'rsync') {
+        // what was laid out to send, read before the staging folder is removed
+        const from = args[args.length - 2].replace(/\/$/, '')
+        const walk = (d: string, rel: string) => {
+          for (const n of readdirSync(d, { withFileTypes: true })) {
+            if (n.isDirectory()) walk(join(d, n.name), `${rel}${n.name}/`)
+            else staged[`${rel}${n.name}`] = readFileSync(join(d, n.name), 'utf8')
+          }
+        }
+        walk(from, '')
+        return { code: 0, stdout: '', stderr: '' }
+      }
       return { code: 1, stdout: '', stderr: `unexpected ${line}` }
     }
     const log: string[] = []
     const ctx = { reg, run, machine: 'mini', home: h, claudeRoot, codexRoot: join(h, '.codex', 'sessions'), log: (l: string) => void log.push(l) }
-    return { h, cwd, calls, log, ctx }
+    const remote = () => calls.filter((c) => c.startsWith('ssh')).map((c) => c.slice(c.indexOf('bo@mini ') + 8))
+    return { h, cwd, top, mainTop, dst, calls, log, ctx, remote, staged }
   }
+
+  it('a worktree whose main checkout is on the target: git worktree add, no clone', async () => {
+    const t = setup({
+      worktree: true,
+      target: (h) => {
+        const main = `/Users/bo${`${h}/code/x`.slice(h.length)}`
+        return { checkouts: { [main]: main }, worktrees: `worktree ${main}\nHEAD 1\nbranch refs/heads/main\n\n` }
+      },
+    })
+    const { moved } = await carryAgents(t.ctx, [{ kind: 'claude', sessionId: SID, cwd: t.cwd, command: 'claude' }], { failFast: true })
+    const main = t.dst(t.mainTop)
+    const wt = t.dst(t.top)
+    expect(moved[0].dstCwd).toBe(wt)
+    expect(t.remote().some((c) => c === `cd ${main} && git fetch origin feat/x && mkdir -p ${main}/.worktrees && git worktree add --track -b feat/x ${wt} origin/feat/x`)).toBe(true)
+    expect(t.remote().some((c) => c.includes('git clone'))).toBe(false)
+    expect(t.log).toContain(`  git: added worktree ${wt} for feat/x from ${main} on mini`)
+  })
+
+  it('an existing local branch is added as a worktree and fast-forwarded', async () => {
+    const t = setup({
+      worktree: true,
+      target: (h) => {
+        const main = `/Users/bo${`${h}/code/x`.slice(h.length)}`
+        return { checkouts: { [main]: main }, worktrees: `worktree ${main}\nHEAD 1\nbranch refs/heads/main\n`, localBranch: true }
+      },
+    })
+    await carryAgents(t.ctx, [{ kind: 'claude', sessionId: SID, cwd: t.cwd, command: 'claude' }], { failFast: true })
+    const wt = t.dst(t.top)
+    expect(t.remote().some((c) => c.endsWith(`git worktree add ${wt} feat/x && git -C ${wt} merge --ff-only origin/feat/x`))).toBe(true)
+  })
+
+  it('the branch is already checked out in another worktree there: that folder is used, cwd and transcript follow it', async () => {
+    let other = ''
+    const t = setup({
+      worktree: true,
+      sub: 'packages/app',
+      target: (h) => {
+        const main = `/Users/bo${`${h}/code/x`.slice(h.length)}`
+        other = `${main}/.claude/worktrees/elsewhere`
+        return {
+          checkouts: { [main]: main },
+          worktrees: `worktree ${main}\nHEAD 1\nbranch refs/heads/main\n\nworktree ${other}\nHEAD 2\nbranch refs/heads/feat/x\n\n`,
+        }
+      },
+    })
+    const { moved } = await carryAgents(t.ctx, [{ kind: 'claude', sessionId: SID, cwd: t.cwd, command: 'claude' }], { failFast: true })
+    expect(moved[0].dstCwd).toBe(`${other}/packages/app`) // the subfolder offset under the folder actually used
+    expect(t.remote()).toContain(`git -C ${other} merge --ff-only origin/feat/x`)
+    expect(t.remote().some((c) => c.includes('worktree add') || c.includes('git clone'))).toBe(false)
+    expect(t.log.some((l) => l.includes(`already checked out in ${other}`) && l.includes('fast-forwarded'))).toBe(true)
+    // the transcript lands in the Claude folder of that cwd, and its paths say so
+    const enc = `${other}/packages/app`.replace(/[^a-zA-Z0-9]/g, '-')
+    expect(t.staged[`.claude/projects/${enc}/${SID}.jsonl`]).toBe(`${JSON.stringify({ cwd: `${other}/packages/app` })}\n`)
+  })
+
+  it('that other worktree has uncommitted changes: used, but not fast-forwarded', async () => {
+    let other = ''
+    const t = setup({
+      worktree: true,
+      target: (h) => {
+        const main = `/Users/bo${`${h}/code/x`.slice(h.length)}`
+        other = `${main}/wt2`
+        return { checkouts: { [main]: main }, worktrees: `worktree ${other}\nHEAD 2\nbranch refs/heads/feat/x\n`, dirty: [other] }
+      },
+    })
+    const { moved } = await carryAgents(t.ctx, [{ kind: 'claude', sessionId: SID, cwd: t.cwd, command: 'claude' }], { failFast: true })
+    expect(moved[0].dstCwd).toBe(other)
+    expect(t.remote().some((c) => c.includes('merge --ff-only'))).toBe(false)
+    expect(t.log.some((l) => /NOT fast-forwarded/.test(l))).toBe(true)
+  })
+
+  it('no copy of the repo on the target: clone (worktree source or not)', async () => {
+    for (const worktree of [true, false]) {
+      const t = setup({ worktree, target: () => ({ checkouts: {} }) })
+      await carryAgents(t.ctx, [{ kind: 'claude', sessionId: SID, cwd: t.cwd, command: 'claude' }], { failFast: true })
+      const wt = t.dst(t.top)
+      expect(t.remote()).toContain(`mkdir -p ${dirname(wt)} && git clone git@github.com:o/x.git ${wt}`)
+      expect(t.remote().some((c) => c.startsWith(`cd ${wt} && git fetch origin feat/x && (git checkout feat/x`))).toBe(true)
+    }
+  })
+
+  it('--dry-run says which it would do, with read-only probes only', async () => {
+    const t = setup({
+      worktree: true,
+      target: (h) => {
+        const main = `/Users/bo${`${h}/code/x`.slice(h.length)}`
+        return { checkouts: { [main]: main }, worktrees: `worktree ${main}\nbranch refs/heads/main\n` }
+      },
+    })
+    await carryAgents({ ...t.ctx, dryRun: true }, [{ kind: 'claude', sessionId: SID, cwd: t.cwd, command: 'claude' }], { failFast: true })
+    expect(t.log.some((l) => l.includes(`git: push feat/x, then add a worktree ${t.dst(t.top)} for feat/x from ${t.dst(t.mainTop)} on mini (new branch tracking origin/feat/x)`))).toBe(true)
+    expect(t.calls.some((c) => c.startsWith('rsync') || c.includes('push -u') || c.includes('worktree add') || c.includes('clone') || c.includes('fetch'))).toBe(false)
+  })
 
   it('pushes the branch, checks it out there, copies transcript and memory, maps paths', async () => {
     const { h, cwd, calls, ctx } = setup()
@@ -108,6 +249,8 @@ describe('carryAgents', () => {
     const remote = calls.filter((c) => c.startsWith('ssh')).map((c) => c.slice(c.indexOf('bo@mini ') + 8))
     expect(remote.some((c) => c.includes(`git -C ${dstCwd} status --porcelain`))).toBe(true)
     expect(remote.some((c) => c.includes('git fetch origin feat/x') && c.includes('git merge --ff-only origin/feat/x'))).toBe(true)
+    // a normal repo: no worktree probing beyond the checkout itself
+    expect(remote.some((c) => c.includes('worktree') || c.includes('git clone'))).toBe(false)
     const rsyncs = calls.filter((c) => c.startsWith('rsync'))
     expect(rsyncs).toHaveLength(2) // transcript, then memory (missing files only)
     expect(rsyncs[1]).toContain('--ignore-existing')
@@ -147,7 +290,7 @@ describe('carryAgents', () => {
   it('dry run copies and pushes nothing', async () => {
     const { cwd, calls, ctx } = setup()
     await carryAgents({ ...ctx, dryRun: true }, [{ kind: 'claude', sessionId: SID, cwd, command: 'claude' }], { failFast: true })
-    expect(calls.some((c) => c.startsWith('rsync') || c.startsWith('ssh') || c.includes('push'))).toBe(false)
+    expect(calls.some((c) => c.startsWith('rsync') || c.includes('push') || c.includes('fetch') || c.includes('git clone') || c.includes('merge'))).toBe(false)
   })
 })
 

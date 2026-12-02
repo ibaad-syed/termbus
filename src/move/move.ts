@@ -1,4 +1,4 @@
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import { TermbusError } from '../core/errors.js'
 import type { Registry } from '../core/machines.js'
 import type { Runner } from '../core/remote.js'
@@ -6,7 +6,10 @@ import type { AgentKind } from '../core/types.js'
 import {
   findClaudeTranscript,
   findCodexTranscript,
+  checkSource,
+  describeBranchPlan,
   localGit,
+  planBranch,
   mapPath,
   sendProjectMemory,
   sendTranscript,
@@ -70,40 +73,46 @@ export async function carryAgents(
   const ops = seatOps(ctx)
   const moved: MovedAgent[] = []
   const skipped: Array<{ agent: MovableAgent; reason: string }> = []
-  const repos = new Map<string, { ok: true } | { ok: false; reason: string }>()
+  // per repo: the folder it lands in on the target (a worktree may already hold the branch elsewhere)
+  const repos = new Map<string, { ok: true; dst: string } | { ok: false; reason: string }>()
   for (const a of agents) {
     try {
       if (a.kind !== 'claude' && a.kind !== 'codex') throw new TermbusError(`${a.kind} conversations cannot be moved (claude and codex can)`)
       const t =
         a.kind === 'claude' ? findClaudeTranscript(ctx.claudeRoot, a.sessionId, a.cwd) : findCodexTranscript(ctx.codexRoot, a.sessionId)
       if (!t) throw new TermbusError(`the ${a.kind} transcript of ${a.sessionId} was not found on this Mac`)
-      const dstCwd = mapPath(a.cwd, ctx.home, dstHome)
+      let dstCwd = mapPath(a.cwd, ctx.home, dstHome)
+      let tops: { srcTop: string; dstTop: string } | null = null
       const git: GitPlan | null = await localGit(ctx.run, a.cwd)
       if (git) {
         let state = repos.get(git.top)
         if (!state) {
           const dstTop = mapPath(git.top, ctx.home, dstHome)
-          if (ctx.dryRun) {
-            if (git.dirty && !ctx.allowDirty) state = { ok: false, reason: `${git.top} has uncommitted changes (--allow-dirty to move without them)` }
-            else {
-              ctx.log(`  git: push ${git.branch}, then check it out in ${dstTop} on ${ctx.machine}`)
-              state = { ok: true }
+          try {
+            if (ctx.dryRun) {
+              checkSource(git, ctx.machine, { allowDirty: ctx.allowDirty })
+              const plan = await planBranch(ops, git, dstTop, ctx.home)
+              ctx.log(`  git: push ${git.branch}, then ${describeBranchPlan(plan, git.branch, ctx.machine)}`)
+              state = { ok: true, dst: plan.dst }
+            } else {
+              const r = await syncBranch(ops, ctx.run, git, dstTop, { allowDirty: ctx.allowDirty, home: ctx.home })
+              for (const l of r.log) ctx.log(`  git: ${l}`)
+              state = { ok: true, dst: r.dst }
             }
-          } else {
-            try {
-              for (const l of await syncBranch(ops, ctx.run, git, dstTop, { allowDirty: ctx.allowDirty })) ctx.log(`  git: ${l}`)
-              state = { ok: true }
-            } catch (e) {
-              state = { ok: false, reason: e instanceof Error ? e.message : String(e) }
-            }
+          } catch (e) {
+            state = { ok: false, reason: e instanceof Error ? e.message : String(e) }
           }
           repos.set(git.top, state)
         }
         if (!state.ok) throw new TermbusError(state.reason)
+        // the agent's place inside the repo, under the folder actually used
+        const rel = relative(git.top, a.cwd)
+        dstCwd = rel && !rel.startsWith('..') ? join(state.dst, rel) : state.dst
+        tops = { srcTop: git.top, dstTop: state.dst }
       } else {
         ctx.log(`  ${a.cwd} is not a git repo — ${ctx.machine} needs ${dstCwd} to exist`)
       }
-      const o = { srcHome: ctx.home, dstHome, dstCwd, claudeRoot: ctx.claudeRoot, codexRoot: ctx.codexRoot, sessionId: a.sessionId, overwrite: ctx.overwrite }
+      const o = { srcHome: ctx.home, dstHome, dstCwd, claudeRoot: ctx.claudeRoot, codexRoot: ctx.codexRoot, sessionId: a.sessionId, overwrite: ctx.overwrite, ...(tops ?? {}) }
       if (ctx.dryRun) ctx.log(`  copy ${t.file}${t.folder ? ' (+ tool results)' : ''} → ${ctx.machine} (paths ${ctx.home} → ${dstHome})`)
       else ctx.log(`  transcript → ${ctx.machine}:~/${await sendTranscript(ops, t, o)}`)
       if (a.kind === 'claude') {
