@@ -2,11 +2,13 @@
 
 ## Unreleased
 
+## 0.6.4 — 2026-12-02
+
+Includes everything from 0.6.3, which was tagged but never published.
+
 - **`move` never needs git credentials on the other Mac.** Over SSH, git there usually cannot use its credentials (they live in the macOS keychain), so termbus no longer has it fetch. The source's commit goes along: a checkout already on the branch with that commit is left as it is ("already up to date"), one that has it is fast-forwarded with no fetch, and when the commit is missing termbus sends it from this Mac over the same SSH link (`git push` into the other repo's `origin/<branch>`, hooks skipped). Only a first copy of the repo still tries `git clone` there (never prompting); if that cannot reach GitHub, termbus creates the repo there and sends the branch itself.
 - **Remote commands find termbus without a login PATH.** Every call to another Mac runs the termbus binary recorded at `machine add`; when none is recorded or it moved, termbus finds it the way an interactive shell there would (nvm, Homebrew), remembers it, and retries.
-
 - **Open a moved session as a tab or a split.** `termbus move` and `restore --on` take `--tab [<window>]` (a new tab of the front window, or of a window given by number or by a pane label in it) or `--split <pane> [--horizontal]`; `--window` stays the default, or set `"openIn": "tab"` in `~/.termbus/config.json`. Names are the other Mac's (`w1.t3.p1` or `mini:w1.t3.p1`; another Mac's label is refused) and are checked before anything is copied; `--dry-run` says where it would open. The tab is named after the session. A local `restore` takes `--tab` too (`--split` is for one session, so restore refuses it).
-
 - **Endpoints: message programs that are not panes.** `termbus endpoint add <name> --exec "<command>" [--on <machine>]` registers a program (a Slack bot, a script) on the Mac where it runs; agents reach it with `termbus send bot:<name> "…"` (another Mac's: `<machine>:bot:<name>`). The program gets the message on stdin and the sender in `TERMBUS_FROM`, `TERMBUS_KIND`, `TERMBUS_ID` and `TERMBUS_ENVELOPE`; exit 0 = taken, its output is the result, 30 s limit. Endpoints show in `termbus list`, are never part of `@all`, and join a department only by name. `ask` and `check` do not apply to them. Also `endpoint list` and `endpoint remove`.
 
 ## 0.6.3 — 2026-12-02
