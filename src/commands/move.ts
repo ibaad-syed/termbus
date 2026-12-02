@@ -10,6 +10,17 @@ import { agentProcessForTty } from '../core/occupant.js'
 import { parseRemoteJson, relay, runTermbus } from '../core/remote.js'
 import { resolveTarget } from '../core/resolve.js'
 import { activeRunner, remoteContext, seatRegistry } from '../core/seats.js'
+import {
+  describePlacement,
+  extractPlacement,
+  normalizePlacement,
+  placementArgs,
+  placementOrDefault,
+  resolvePlacement,
+  type Placement,
+  type ResolvedPlacement,
+} from '../core/placement.js'
+import type { Backend, Pane } from '../core/types.js'
 import { carryAgents, defaultRoots, type MovableAgent, type MoveContext } from '../move/move.js'
 import { mapPath } from '../move/transfer.js'
 import { liveAgents, snapshotFile, terminalInstance } from '../restore/capture.js'
@@ -47,8 +58,9 @@ function moveContext(reg: Registry, machine: string, v: { 'allow-dirty'?: boolea
 }
 
 export async function cmdMove(argv: string[]): Promise<void> {
+  const ex = extractPlacement(argv, { required: 2 })
   const { values, positionals } = parseArgs({
-    args: argv,
+    args: ex.rest,
     options: {
       'allow-dirty': { type: 'boolean' },
       overwrite: { type: 'boolean' },
@@ -74,12 +86,18 @@ export async function cmdMove(argv: string[]): Promise<void> {
   const id = await probeAgentIdentity(proc.kind, proc.pid)
   if (!id.sessionId || !id.cwd) throw new TermbusError(`could not tell which ${proc.kind} conversation ${pane.label} is running — nothing moved`)
   const agent: MovableAgent = { kind: proc.kind, sessionId: id.sessionId, cwd: id.cwd, command: proc.command }
-  console.log(`${values['dry-run'] ? 'would move' : 'moving'} ${pane.label} (${proc.kind} ${id.sessionId.slice(0, 8)}, ${id.cwd}) → ${machine}`)
+  // where it opens there: checked before anything is copied
+  const where = await targetPlacement(reg, machine, ex.placement)
+  console.log(`${values['dry-run'] ? 'would move' : 'moving'} ${pane.label} (${proc.kind} ${id.sessionId.slice(0, 8)}, ${id.cwd}) → ${machine}, ${describePlacement(where, machine)}`)
   const { moved } = await carryAgents(ctx, [agent], { failFast: true })
   const m = moved[0]
-  const open = ['open-agent', '--kind', m.kind, '--session', m.sessionId, '--cwd', m.dstCwd, '--command', m.dstCommand]
+  const open = [
+    'open-agent', '--kind', m.kind, '--session', m.sessionId, '--cwd', m.dstCwd, '--command', m.dstCommand,
+    ...placementArgs(where),
+    ...(pane.title ? ['--title', pane.title] : []),
+  ]
   if (values['dry-run']) {
-    console.log(`  then on ${machine}: termbus ${open.join(' ')}`)
+    console.log(`  then on ${machine}: open it ${describePlacement(where, machine)} — termbus ${open.join(' ')}`)
     return
   }
   const res = await runTermbus(remoteContext(reg), machine, open, { timeoutMs: 60_000 })
@@ -93,9 +111,10 @@ export async function cmdMove(argv: string[]): Promise<void> {
 
 /** Internal (called over SSH by `move`): open a resumed agent in a new iTerm2 window. */
 export async function cmdOpenAgent(argv: string[]): Promise<void> {
+  const ex = extractPlacement(argv, { required: 0, valued: ['--kind', '--session', '--cwd', '--command', '--title'] })
   const { values } = parseArgs({
-    args: argv,
-    options: { kind: { type: 'string' }, session: { type: 'string' }, cwd: { type: 'string' }, command: { type: 'string' } },
+    args: ex.rest,
+    options: { kind: { type: 'string' }, session: { type: 'string' }, cwd: { type: 'string' }, command: { type: 'string' }, title: { type: 'string' } },
   })
   const kind = values.kind ?? ''
   const def = agentDef(kind)
@@ -114,9 +133,14 @@ export async function cmdOpenAgent(argv: string[]): Promise<void> {
   writeFileSync(script, launchScript(userInfo().shell || process.env.SHELL || '/bin/zsh', line), { mode: 0o700 })
   chmodSync(script, 0o700)
   const backend = detectBackend()
-  if (!backend.createWindow) throw new TermbusError(`the ${backend.name} backend cannot create panes`)
-  await backend.createWindow({ command: /\s/.test(script) ? `"${script}"` : script })
-  console.log(`opened ${kind} ${session.slice(0, 8)} in a new iTerm2 window: $ ${line}${dropped.length ? `   (not carried over: ${dropped.join(' ')})` : ''}`)
+  // the caller resolved the placement on this Mac's panes; resolve again (panes may have moved meanwhile)
+  const placement = normalizePlacement(ex.placement ?? { kind: 'window' }, seatRegistry(), null)
+  const where = placement.kind === 'window' ? ({ kind: 'window' } as const) : resolvePlacement(await backend.listPanes(), placement, 'this Mac')
+  const opts = { command: /\s/.test(script) ? `"${script}"` : script }
+  const opened = await openPlaced(backend, where, opts)
+  // name the tab after the session, as restore does (not for a split: the tab is shared)
+  if (values.title && where.kind !== 'split') await backend.setTabTitles?.([{ paneId: opened, title: values.title }]).catch(() => [])
+  console.log(`opened ${kind} ${session.slice(0, 8)} ${describePlacement(where, 'this Mac').replace(/ on this Mac/, '')}: $ ${line}${dropped.length ? `   (not carried over: ${dropped.join(' ')})` : ''}`)
 }
 
 /** The generation to send: the one asked for, else the newest that had agents. */
@@ -161,16 +185,22 @@ export function generationForSeat(
 }
 
 /** `termbus restore [--generation N] --on <machine>` */
-export async function restoreOn(values: {
-  on?: string
-  generation?: string
-  'dry-run'?: boolean
-  'allow-dirty'?: boolean
-  overwrite?: boolean
-}): Promise<void> {
+export async function restoreOn(
+  values: {
+    on?: string
+    generation?: string
+    'dry-run'?: boolean
+    'allow-dirty'?: boolean
+    overwrite?: boolean
+  },
+  placement: Placement | null = null,
+): Promise<void> {
   const reg = needRegistry()
   const machine = (values.on ?? '').toLowerCase()
   const ctx = moveContext(reg, machine, values)
+  // where the snapshot opens there: checked before anything is copied
+  const where = await targetPlacement(reg, machine, placement)
+  console.log(`opens ${where.kind === 'tab' ? `as new tabs of window ${where.windowIndex} on ${machine}` : `in new windows on ${machine}`}`)
   const store = loadStore(snapshotFile())
   const gen = pickForMove(store.generations, values.generation)
   if (!gen) throw new TermbusError(values.generation ? `no snapshot ${values.generation} — see \`termbus restore --list\`` : 'no snapshot with agents to restore')
@@ -193,7 +223,7 @@ export async function restoreOn(values: {
   if (imp.code !== 0) throw new TermbusError(`${machine} could not take the snapshot: ${imp.stderr.trim().split('\n')[0] ?? ''}`)
   const { id } = parseRemoteJson<{ id: number }>(machine, imp)
   console.log(`  added as snapshot ${id} on ${machine} (its own snapshots kept; backup made)`)
-  relay(await runTermbus(rctx, machine, ['restore', '--generation', String(id)], { timeoutMs: 120_000 }))
+  relay(await runTermbus(rctx, machine, ['restore', '--generation', String(id), ...(where.kind === 'tab' ? [`--tab=${where.nearId}`] : ['--window'])], { timeoutMs: 120_000 }))
 }
 
 /** `snapshot --import` (over SSH, from `restore --on`): add a generation from stdin after a backup. */
@@ -210,4 +240,32 @@ export async function importSnapshotFromStdin(): Promise<void> {
   const { store, id } = importGeneration(loadStore(path), gen, await terminalInstance())
   saveStore(path, store)
   console.log(JSON.stringify({ id }))
+}
+
+/** Open on this Mac where `where` says: a window, a tab of a window, or a split. Returns the new pane's id. */
+export async function openPlaced(backend: Backend, where: ResolvedPlacement, opts: { command: string }): Promise<string> {
+  if (where.kind === 'tab') {
+    if (!backend.createTab) throw new TermbusError(`the ${backend.name} backend cannot open tabs`)
+    return backend.createTab(where.nearId, opts)
+  }
+  if (where.kind === 'split') {
+    if (!backend.splitPane) throw new TermbusError(`the ${backend.name} backend cannot split panes`)
+    return backend.splitPane(where.paneId, { ...opts, stacked: where.horizontal })
+  }
+  if (!backend.createWindow) throw new TermbusError(`the ${backend.name} backend cannot create panes`)
+  return backend.createWindow(opts)
+}
+
+/**
+ * The placement for a session opening on another Mac: the flags (else the
+ * openIn default), its names checked against that Mac's panes through the
+ * same remote path \`list\` uses — so a wrong window or pane fails before
+ * anything is copied.
+ */
+export async function targetPlacement(reg: Registry, machine: string, p: Placement | null): Promise<ResolvedPlacement> {
+  const placement = normalizePlacement(placementOrDefault(p), reg, machine)
+  if (placement.kind === 'window') return { kind: 'window' }
+  const res = await runTermbus(remoteContext(reg), machine, ['list', '--here', '--json'], { timeoutMs: 15_000 })
+  if (res.code !== 0) throw new TermbusError(`could not read ${machine}'s panes to place the session: ${res.stderr.trim().split('\n')[0] ?? ''}`, res.code)
+  return resolvePlacement(parseRemoteJson<Pane[]>(machine, res), placement, machine)
 }

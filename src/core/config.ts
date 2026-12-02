@@ -10,6 +10,8 @@ export interface BridgeConfig {
   allowExec?: boolean
   /** this Mac's local consent for HQ's "Full auto" commands (implies allowExec) */
   allowAutoExec?: boolean
+  /** where `move` / `restore` open sessions when no --window/--tab/--split is given */
+  openIn?: 'tab' | 'window'
 }
 
 export function configFile(env: Record<string, string | undefined> = process.env): string {

@@ -8,6 +8,8 @@ import { TermbusError } from '../core/errors.js'
 import type { Backend } from '../core/types.js'
 import { remapMarks, updateMarks } from '../core/marks.js'
 import { remapMembers, updateOrg } from '../core/org.js'
+import { extractPlacement, normalizePlacement, placementOrDefault, resolvePlacement, type Placement } from '../core/placement.js'
+import { seatRegistry } from '../core/seats.js'
 import { liveAgents, snapshotFile, terminalInstance } from '../restore/capture.js'
 import { describeTree, planRestore, tabLayout, type LeafSpec } from '../restore/plan.js'
 import { firstLeaf, type SplitTree } from '../restore/layout.js'
@@ -26,6 +28,8 @@ const USAGE =
   '                  a pinned snapshot can be named instead (`termbus snapshot --pin <name>`)\n' +
   '  --force         also open agents skipped as "possibly running" (an agent running here\n' +
   '                  could not be identified); agents known to be running are still skipped\n' +
+  '  --window        (default) each saved window in a new window; --tab [<window>]: as new tabs of\n' +
+  '                  that window (number, or a pane label in it; default the front one)\n' +
   '  --on <machine>  reopen it on another Mac (transcripts, git branch and memory go along;\n' +
   '                  --allow-dirty, --overwrite as for `termbus move`)'
 
@@ -91,8 +95,12 @@ export function acquireLock(path: string, pid = process.pid): () => void {
 }
 
 export async function cmdRestore(argv: string[]): Promise<void> {
+  const ex = extractPlacement(argv, { required: 0, valued: ['--generation', '--on'] })
+  if (ex.placement?.kind === 'split') {
+    throw new TermbusError('--split opens one session; a snapshot has several — restore with --tab or --window (to split, use `termbus move`)')
+  }
   const { values, positionals } = parseArgs({
-    args: argv,
+    args: ex.rest,
     allowPositionals: true,
     options: {
       'dry-run': { type: 'boolean' },
@@ -109,7 +117,7 @@ export async function cmdRestore(argv: string[]): Promise<void> {
     console.log(USAGE)
     return
   }
-  if (values.on) return (await import('./move.js')).restoreOn({ ...values, generation: values.generation ?? positionals[0] })
+  if (values.on) return (await import('./move.js')).restoreOn({ ...values, generation: values.generation ?? positionals[0] }, ex.placement)
   const store = loadStore(snapshotFile())
   const instance = await terminalInstance()
   if (values.list) return printList(store.generations, instance)
@@ -143,13 +151,13 @@ export async function cmdRestore(argv: string[]): Promise<void> {
   const backend = detectBackend()
   const release = values['dry-run'] ? () => {} : acquireLock(join(dirname(snapshotFile()), 'restore.lock'))
   try {
-    await runRestore(backend, gen, !!values['dry-run'], !!values.force)
+    await runRestore(backend, gen, !!values['dry-run'], !!values.force, normalizePlacement(placementOrDefault(ex.placement), seatRegistry(), null))
   } finally {
     release()
   }
 }
 
-async function runRestore(backend: Backend, gen: Generation, dryRun: boolean, force: boolean): Promise<void> {
+async function runRestore(backend: Backend, gen: Generation, dryRun: boolean, force: boolean, placement: Placement = { kind: 'window' }): Promise<void> {
   // live = running anywhere on this Mac, found by process, not by pane list; pane
   // titles (when iTerm2 is up) identify Codex conversations
   const panes = backend.listPanesIfRunning ? await backend.listPanesIfRunning().catch(() => null) : null
@@ -184,6 +192,9 @@ async function runRestore(backend: Backend, gen: Generation, dryRun: boolean, fo
       ),
     ),
   )
+  // --tab: every restored tab goes into that window instead of new windows (checked before anything opens)
+  const where = placement.kind === 'window' ? ({ kind: 'window' } as const) : resolvePlacement((await backend.listPanesIfRunning?.()) ?? [], placement, 'this Mac')
+  console.log(`  opens ${where.kind === 'tab' ? `as new tabs of window ${where.windowIndex}` : 'in new windows'}`)
   if (dryRun) return
 
   if (!backend.createWindow || !backend.createTab || !backend.splitPane) {
@@ -218,7 +229,7 @@ async function runRestore(backend: Backend, gen: Generation, dryRun: boolean, fo
   }
   const names: Array<{ paneId: string; title: string }> = []
   for (const win of tabs) {
-    let anchor: string | null = null // a pane in this window, for new tabs
+    let anchor: string | null = where.kind === 'tab' ? where.nearId : null // a pane in this window, for new tabs
     for (const { tree, leaves, name } of win) {
       const rootSpec = leaves.get(firstLeaf(tree))!
       const opts = optsFor(rootSpec)
