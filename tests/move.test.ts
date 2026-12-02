@@ -293,6 +293,15 @@ describe('carryAgents', () => {
       expect(t.remote().some((c) => c.includes('git merge --ff-only') && c.includes('--set-upstream-to=origin/feat/x'))).toBe(true)
     })
 
+    it('a remaining GitHub auth failure there is worded without gh auth setup-git', async () => {
+      const { gitAuthError } = await import('../src/move/transfer.js')
+      const e = gitAuthError('laptop', "fatal: could not read Username for 'https://github.com': terminal prompts disabled", 'checking out dev failed')!
+      expect(e.message).toBe(
+        "git on laptop can't reach GitHub over SSH (its login is in the macOS keychain); termbus sends the commits over SSH itself, but checking out dev failed (fatal: could not read Username for 'https://github.com': terminal prompts disabled)",
+      )
+      expect(e.message).not.toMatch(/setup-git/)
+    })
+
     it('a failed send is said as such (no GitHub advice)', async () => {
       const t = onBranch('missing')
       const run = t.ctx.run
@@ -309,7 +318,10 @@ describe('carryAgents', () => {
       expect(t.remote().some((c) => c.includes(`git -C ${wt} init -q && git -C ${wt} remote add origin git@github.com:o/x.git`))).toBe(true)
       expect(t.sends()).toEqual([`git -C ${t.top} push --no-verify --quiet bo@mini:${wt} +${SHA}:refs/remotes/origin/feat/x`])
       expect(t.remote().some((c) => c.startsWith(`cd ${wt} && (git checkout -q feat/x 2>/dev/null || git checkout -q -b feat/x ${SHA})`))).toBe(true)
-      expect(t.log.some((l) => /could not clone from GitHub over SSH .*set up .* from here instead/.test(l))).toBe(true)
+      expect(t.log).toContain(
+        `  git: git on mini can't reach GitHub over SSH (its login is in the macOS keychain); termbus sent the commits over SSH instead (${wt} has only feat/x; a later \`git fetch\` there needs that Mac's own GitHub login)`,
+      )
+      expect(t.log.join('\n')).not.toMatch(/gh auth setup-git/)
     })
 
     it('a worktree from a main checkout that has the commit: nothing sent, no upstream change', async () => {
@@ -328,7 +340,8 @@ describe('carryAgents', () => {
     it('--dry-run says the commits would be sent from here, and sends nothing', async () => {
       const t = onBranch('missing')
       await carryAgents({ ...t.ctx, dryRun: true }, [{ kind: 'claude', sessionId: SID, cwd: t.cwd, command: 'claude' }], { failFast: true })
-      expect(t.log.some((l) => l.includes('(the commits sent from here over SSH; no fetch there)'))).toBe(true)
+      expect(t.log.some((l) => l.includes('(commits sent over SSH (no GitHub login needed on mini))'))).toBe(true)
+      expect(t.calls.some((c) => c.includes('ls-remote'))).toBe(false)
       expect(t.sends()).toEqual([])
       const ok = onBranch('contains')
       await carryAgents({ ...ok.ctx, dryRun: true }, [{ kind: 'claude', sessionId: SID, cwd: ok.cwd, command: 'claude' }], { failFast: true })
@@ -390,7 +403,7 @@ describe('carryAgents', () => {
       const t = setup({ branch: 'feat/y', target: (h) => ({ checkouts: { [`/Users/bo${`${h}/code/x`.slice(h.length)}`]: { branch: 'dev' } } }) })
       await carryAgents({ ...t.ctx, dryRun: true }, [{ kind: 'claude', sessionId: SID, cwd: t.cwd, command: 'claude' }], { failFast: true })
       const main = t.dst(t.mainTop)
-      expect(t.log).toContain(`  git: push feat/y (1 commit ahead of origin), then mini's x is on dev, so it is left alone; add worktree ${main}/.worktrees/feat-y for feat/y from ${main} on mini (new branch) (the commits sent from here over SSH; no fetch there)`)
+      expect(t.log).toContain(`  git: push feat/y (1 commit ahead of origin), then mini's x is on dev, so it is left alone; add worktree ${main}/.worktrees/feat-y for feat/y from ${main} on mini (new branch) (commits sent over SSH (no GitHub login needed on mini))`)
     })
     it('a worktree there already has the branch: that one is used', async () => {
       const t = setup({
@@ -434,7 +447,7 @@ describe('carryAgents', () => {
       },
     })
     await carryAgents({ ...t.ctx, dryRun: true }, [{ kind: 'claude', sessionId: SID, cwd: t.cwd, command: 'claude' }], { failFast: true })
-    expect(t.log).toContain(`  git: push feat/x (1 commit ahead of origin), then add worktree ${t.dst(t.top)} for feat/x from ${t.dst(t.mainTop)} on mini (new branch) (the commits sent from here over SSH; no fetch there)`)
+    expect(t.log).toContain(`  git: push feat/x (1 commit ahead of origin), then add worktree ${t.dst(t.top)} for feat/x from ${t.dst(t.mainTop)} on mini (new branch) (commits sent over SSH (no GitHub login needed on mini))`)
     // only read-only probes there; here, at most a fetch to measure "ahead"
     expect(t.calls.some((c) => c.startsWith('rsync') || c.includes('push -u') || c.includes('worktree add') || c.includes('clone'))).toBe(false)
     expect(t.remote().some((c) => / fetch |merge --ff-only|worktree add/.test(c))).toBe(false)

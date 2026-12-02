@@ -281,7 +281,7 @@ const AUTH_FAILURE = /could not read Username|could not read Password|Authentica
 export function gitAuthError(machine: string, stderr: string, what: string): TermbusError | null {
   if (!AUTH_FAILURE.test(stderr)) return null
   return new TermbusError(
-    `git on ${machine} can't reach GitHub without its keychain over SSH; termbus sends the commits itself, but ${what} ` +
+    `git on ${machine} can't reach GitHub over SSH (its login is in the macOS keychain); termbus sends the commits over SSH itself, but ${what} ` +
       `(${stderr.trim().split('\n').filter(Boolean).slice(-1)[0] ?? ''})`,
   )
 }
@@ -401,7 +401,7 @@ export async function planBranch(ops: SeatOps, git: GitPlan, dstTop: string, hom
 export function describeBranchPlan(p: BranchPlan, branch: string, machine: string): string {
   const lead = 'note' in p && p.note ? `${p.note}; ` : ''
   const how = (c: CommitState) =>
-    c === 'present' ? ' (the commit is already there: no fetch)' : c === 'missing' ? ' (the commits sent from here over SSH; no fetch there)' : ''
+    c === 'present' ? ' (the commit is already there: no fetch)' : c === 'missing' ? ` (commits sent over SSH (no GitHub login needed on ${machine}))` : ''
   switch (p.kind) {
     case 'existing':
       if (p.onBranch && p.commit === 'contains') return `${p.dst} on ${machine} is already on ${branch} and up to date — nothing to fetch or check out`
@@ -412,7 +412,7 @@ export function describeBranchPlan(p: BranchPlan, branch: string, machine: strin
     case 'worktree-add':
       return `${lead}add worktree ${p.dst} for ${branch} from ${p.main} on ${machine}${p.localBranch ? '' : ' (new branch)'}${how(p.commit)}`
     case 'clone':
-      return `clone the repo into ${p.dst} on ${machine} (no copy of it there yet; if GitHub can't be reached from there, set it up from here over SSH) and check out ${branch}`
+      return `clone the repo into ${p.dst} on ${machine} (no copy of it there yet; if GitHub can't be reached from there, the repo is set up there and the commits sent over SSH (no GitHub login needed on ${machine})) and check out ${branch}`
   }
 }
 
@@ -492,7 +492,7 @@ export async function syncBranch(
   const sendIfMissing = async (dir: string, c: CommitState) => {
     if (c !== 'missing') return false
     await sendCommits(run, ops, git, dir, o.home)
-    log.push(`sent the commits of ${git.branch} to ${ops.machine} over SSH`)
+    log.push(`sent the commits of ${git.branch} to ${ops.machine} over SSH (no GitHub login needed there)`)
     return true
   }
   // once origin/<branch> exists there (sent, or fetched by a clone), the branch tracks it
@@ -510,9 +510,11 @@ export async function syncBranch(
           `test ! -e ${q(dstTop)} -o -z "$(ls -A ${q(dstTop)} 2>/dev/null)" && mkdir -p ${q(dstTop)} && git -C ${q(dstTop)} init -q && git -C ${q(dstTop)} remote add origin ${q(git.remote)}`,
         )
         if (init.code !== 0) fail(`setting up ${dstTop}`, init)
-        log.push(`git on ${ops.machine} could not clone from GitHub over SSH (${lastLine(clone.stderr)}); set up ${dstTop} from here instead`)
         await sendCommits(run, ops, git, dstTop, o.home)
-        log.push(`sent the commits of ${git.branch} to ${ops.machine} over SSH`)
+        log.push(
+          `git on ${ops.machine} can't reach GitHub over SSH (its login is in the macOS keychain); termbus sent the commits over SSH instead ` +
+            `(${dstTop} has only ${git.branch}; a later \`git fetch\` there needs that Mac's own GitHub login)`,
+        )
       }
       const co = await onSeat(
         ops,
