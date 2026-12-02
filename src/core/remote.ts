@@ -117,6 +117,36 @@ export function remoteTermbusCommand(entry: Pick<MachineEntry, 'bin'>, argv: str
   return `/bin/zsh -lc ${shellQuote(['termbus', ...argv].map(shellQuote).join(' '))}`
 }
 
+/** What a remote login shell knows: user, home, host, node, termbus. */
+export interface RemoteFacts {
+  user: string
+  home: string
+  host: string
+  node: string
+  termbus: string
+  cli: string
+  version: string
+}
+
+/** One SSH call: an interactive login zsh so nvm/Homebrew paths are there; markers survive rc-file chatter. */
+export function factsScript(): string {
+  const inner = [
+    'echo "__TB__user=$(whoami)"',
+    'echo "__TB__home=$HOME"',
+    'echo "__TB__host=$(hostname)"',
+    'echo "__TB__node=$(command -v node)"',
+    'echo "__TB__termbus=$(command -v termbus)"',
+    `echo "__TB__cli=$(node -e 'try{console.log(require("fs").realpathSync(process.argv[1]))}catch{}' "$(command -v termbus)" 2>/dev/null)"`,
+    'echo "__TB__version=$(termbus --version 2>/dev/null)"',
+  ].join('; ')
+  return `/bin/zsh -ilc ${shellQuote(inner)} </dev/null 2>/dev/null`
+}
+
+export function parseFacts(stdout: string): RemoteFacts {
+  const get = (k: string) => stdout.match(new RegExp(`^__TB__${k}=(.*)$`, 'm'))?.[1]?.trim() ?? ''
+  return { user: get('user'), home: get('home'), host: get('host'), node: get('node'), termbus: get('termbus'), cli: get('cli'), version: get('version') }
+}
+
 export interface RemoteContext {
   reg: Registry
   run?: Runner
@@ -173,14 +203,38 @@ export async function runTermbus(
   const entry = ctx.reg.machines[machine]
   if (!entry) throw new TermbusError(`no machine "${machine}" — see \`termbus machine list\``)
   const env = `TERMBUS_OSA_TIMEOUT_MS=${remoteOsaBudgetMs(opts.timeoutMs ?? 15_000)} `
+  // the binary recorded at `machine add`: a non-login SSH session has no nvm/Homebrew PATH
   let res = await sshRun(ctx, machine, env + remoteTermbusCommand(entry, argv), opts)
   if (entry.bin && (res.code === 126 || res.code === 127)) {
     res = await sshRun(ctx, machine, env + remoteTermbusCommand({}, argv), opts)
   }
-  if (res.code === 127 && /termbus: (command )?not found|command not found: termbus/.test(res.stderr)) {
-    throw new TermbusError(`termbus is not installed on "${machine}" — run \`termbus machine add ${machine} ${entry.ssh}\` again to install it`)
+  if (res.code === 126 || res.code === 127) {
+    // none recorded, or it moved (node upgraded): find it the way a person's shell would, remember it, retry
+    const bin = await relearnBin(ctx, machine)
+    if (bin) {
+      entry.bin = bin
+      res = await sshRun(ctx, machine, env + remoteTermbusCommand(entry, argv), opts)
+    } else {
+      throw new TermbusError(`termbus is not installed on "${machine}" (not found even in an interactive shell there) — run \`termbus machine add ${machine} ${entry.ssh}\` again to install it`)
+    }
   }
   return res
+}
+
+/** The [node, cli.js] an interactive login shell on that Mac finds, saved to machines.json. */
+async function relearnBin(ctx: RemoteContext, machine: string): Promise<string[] | null> {
+  const r = await sshRun(ctx, machine, factsScript(), { timeoutMs: 30_000 }).catch(() => null)
+  if (!r) return null
+  const f = parseFacts(r.stdout)
+  if (!f.node || !f.cli) return null
+  const bin = [f.node, f.cli]
+  try {
+    const { updateRegistry } = await import('./machines.js')
+    updateRegistry((reg) => (reg.machines[machine] ? { ...reg, machines: { ...reg.machines, [machine]: { ...reg.machines[machine], bin, ...(f.version ? { version: f.version } : {}) } } } : reg))
+  } catch {
+    // a registry we cannot write (tests, read-only): the retry still uses it
+  }
+  return bin
 }
 
 /** Pass a remote command's output and exit code through as our own. */

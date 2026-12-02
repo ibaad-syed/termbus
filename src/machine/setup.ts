@@ -115,35 +115,8 @@ export async function tailscaleStatus(run: Runner): Promise<{ installed: boolean
   return { installed: false, running: false, dnsName: null }
 }
 
-/** What a remote login shell knows: user, home, host, node, termbus. */
-export interface RemoteFacts {
-  user: string
-  home: string
-  host: string
-  node: string
-  termbus: string
-  cli: string
-  version: string
-}
-
-/** One SSH call: an interactive login zsh so nvm/Homebrew paths are there; markers survive rc-file chatter. */
-export function factsScript(): string {
-  const inner = [
-    'echo "__TB__user=$(whoami)"',
-    'echo "__TB__home=$HOME"',
-    'echo "__TB__host=$(hostname)"',
-    'echo "__TB__node=$(command -v node)"',
-    'echo "__TB__termbus=$(command -v termbus)"',
-    `echo "__TB__cli=$(node -e 'try{console.log(require("fs").realpathSync(process.argv[1]))}catch{}' "$(command -v termbus)" 2>/dev/null)"`,
-    'echo "__TB__version=$(termbus --version 2>/dev/null)"',
-  ].join('; ')
-  return `/bin/zsh -ilc ${shellQuote(inner)} </dev/null 2>/dev/null`
-}
-
-export function parseFacts(stdout: string): RemoteFacts {
-  const get = (k: string) => stdout.match(new RegExp(`^__TB__${k}=(.*)$`, 'm'))?.[1]?.trim() ?? ''
-  return { user: get('user'), home: get('home'), host: get('host'), node: get('node'), termbus: get('termbus'), cli: get('cli'), version: get('version') }
-}
+export { factsScript, parseFacts, type RemoteFacts } from '../core/remote.js'
+import { factsScript, parseFacts } from '../core/remote.js'
 
 function sshArgs(deps: SetupDeps, target: string, command: string): string[] {
   // setup is the one place a never-seen host key is accepted (a changed one never is)
