@@ -99,6 +99,9 @@ async function main(): Promise<void> {
       const { join } = await import('node:path')
       const { packageRoot } = await import('./commands/install-skill.js')
       console.log((JSON.parse(readFileSync(join(packageRoot(), 'package.json'), 'utf8')) as { version: string }).version)
+      // stdout stays the bare version (other Macs read it); a mismatch goes to stderr
+      const w = await (await import('./service/version.js')).serviceVersionMismatch().catch(() => null)
+      if (w) console.error(`termbus: ${w}`)
       return
     }
     case undefined:

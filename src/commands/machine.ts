@@ -208,7 +208,8 @@ export async function cmdMachine(argv: string[]): Promise<void> {
       // is this Mac's termbus service answering (it serves the iTerm2 calls of other Macs)?
       const { callService, serviceSocketPath } = await import('../service/protocol.js')
       const r = (await callService(serviceSocketPath(), 'ping', {}, { connectMs: 1000, replyMs: 5000 }).catch(() => null)) as { version?: string; pid?: number } | null
-      console.log(JSON.stringify(r ? { running: true, version: r.version, pid: r.pid } : { running: false }))
+      const cli = version()
+      console.log(JSON.stringify(r ? { running: true, version: r.version, pid: r.pid, cli, ...(r.version !== cli ? { mismatch: true } : {}) } : { running: false, cli }))
       return
     }
     case 'automation': {
@@ -222,6 +223,17 @@ export async function cmdMachine(argv: string[]): Promise<void> {
     }
     default:
       throw new TermbusError(`unknown machine command "${sub}"\n${USAGE}`)
+  }
+}
+
+/** Keep the stored version of a seat current whenever it answers (machines.json said 0.6.1 long after an update). */
+export function rememberVersion(name: string, v: string, file?: string): void {
+  try {
+    const reg = loadRegistry(file)
+    if (!reg?.machines[name] || !v || reg.machines[name].version === v) return
+    updateRegistry((r) => (r.machines[name] ? { ...r, machines: { ...r.machines, [name]: { ...r.machines[name], version: v } } } : r), file)
+  } catch {
+    // a busy or broken registry must not fail a ping
   }
 }
 
@@ -240,6 +252,7 @@ async function listMachines(json: boolean): Promise<void> {
         const r = await runTermbus(ctx, name, ['seat', '--json'], { timeoutMs: 8000 })
         if (r.code !== 0) return { name, ssh: m.ssh, seat: m.seat ?? null, status: 'error', detail: r.stderr.trim().split('\n')[0] ?? '' }
         const info = JSON.parse(r.stdout) as { seat: string; version: string }
+        rememberVersion(name, info.version)
         return { name, ssh: m.ssh, seat: info.seat, status: 'online', version: info.version }
       } catch (e) {
         return { name, ssh: m.ssh, seat: m.seat ?? null, status: 'offline', detail: e instanceof Error ? e.message.split('\n')[0] : String(e) }
@@ -247,6 +260,9 @@ async function listMachines(json: boolean): Promise<void> {
     }),
   )
   const self = { name: reg.self.name, ssh: '(this Mac)', seat: reg.self.seat, status: 'here', version: version() }
+  const { serviceVersionMismatch } = await import('../service/version.js')
+  const mismatch = await serviceVersionMismatch(self.version).catch(() => null)
+  if (mismatch) console.error(`termbus: ${mismatch}`)
   if (json) {
     console.log(JSON.stringify([self, ...rows], null, 2))
     return
@@ -276,6 +292,7 @@ export async function pingSeat(reg: Registry, name: string, o: { acceptNew?: boo
     const r = await runTermbus(ctx, name, ['seat', '--json'], { timeoutMs: 15_000, acceptNew: o.acceptNew })
     if (r.code !== 0) throw new Error(r.stderr.trim().split('\n')[0] || `exit ${r.code}`)
     const info = JSON.parse(r.stdout) as { seat: string; version: string }
+    rememberVersion(name, info.version)
     const out: PingResult = { ok: true, seat: info.seat, version: info.version }
     const fp = await hostKeyFingerprint(ctx.run!, r.stderr)
     if (fp) out.hostKey = fp

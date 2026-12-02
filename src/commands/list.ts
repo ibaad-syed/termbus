@@ -41,9 +41,7 @@ export async function listOtherSeats(ctx: RemoteContext, timeoutMs = 12_000): Pr
         const res = explainOldRemote(machine, await runTermbus(ctx, machine, ['list', '--here', '--json'], { timeoutMs }))
         if (res.code !== 0) {
           // SSH got there: say what stopped termbus, not "offline"
-          const why = classifyRemoteFailure(res.stderr)
-          const error = res.stderr.trim().split('\n')[0] || `exit ${res.code}`
-          return why ? { machine, offline: true, status: why, error: seatStatusText(machine, why) } : { machine, offline: true, status: 'error', error }
+          return seatProblem(machine, res.stderr.trim() || `exit ${res.code}`)
         }
         const panes = parseRemoteJson<ListedPane[]>(machine, res)
         return { machine, panes: panes.map((p) => ({ ...p, isSelf: false, machine, target: `${machine}:${p.label}` })) }
@@ -88,34 +86,47 @@ export async function cmdList(argv: string[]): Promise<void> {
   const backend = detectBackend()
   if (values.here && process.env.SSH_CONNECTION) await assertDrivable()
   const remote = reg && otherSeats(reg).length > 0 ? listOtherSeats(remoteContext(reg)) : null
-  const panes = await backend.listPanes()
-  const org = loadOrg()
-  const enriched = await Promise.all(
-    panes.map(async (p) => {
-      const occ = await occupantForPane(p)
-      let state: AgentScreenState | null = null
-      if (isAgentKind(occ.kind)) {
-        try {
-          state = agentScreenState(occ.kind, await backend.readScreen(p.id))
-        } catch {
-          // pane may have closed between list and read; leave state unknown
+  const localPanes = async () => {
+    const panes = await backend.listPanes()
+    const org = loadOrg()
+    return Promise.all(
+      panes.map(async (p) => {
+        const occ = await occupantForPane(p)
+        let state: AgentScreenState | null = null
+        if (isAgentKind(occ.kind)) {
+          try {
+            state = agentScreenState(occ.kind, await backend.readScreen(p.id))
+          } catch {
+            // pane may have closed between list and read; leave state unknown
+          }
         }
-      }
-      return { ...p, occupant: occ.kind, marked: occ.marked === true, occupantCommand: occ.command, state, busy: state === 'busy', department: departmentOf(org, p.id)?.name ?? null }
-    }),
-  )
+        return { ...p, occupant: occ.kind, marked: occ.marked === true, occupantCommand: occ.command, state, busy: state === 'busy', department: departmentOf(org, p.id)?.name ?? null }
+      }),
+    )
+  }
   if (reg && remote) {
+    // this seat failing (iTerm2 blocked, closed…) is one status row like any other seat's: the rest still list
+    let enriched: Awaited<ReturnType<typeof localPanes>> = []
+    let selfProblem: SeatListing | null = null
+    try {
+      enriched = await localPanes()
+    } catch (e) {
+      selfProblem = seatProblem(reg.self.name, e instanceof Error ? e.message : String(e))
+    }
     const others = await remote
+    const all = selfProblem ? [selfProblem, ...others] : others
+    await warnServiceVersion()
     if (values.json) {
       const local = enriched.map((p) => ({ ...p, machine: reg.self.name, target: p.label }))
       console.log(JSON.stringify([...local, ...others.flatMap((s) => ('panes' in s ? s.panes : []))], null, 2))
-      for (const s of others) if ('offline' in s) console.error(`termbus: ${s.machine} ${s.status === 'offline' ? 'offline — ' : ''}${s.error}`)
+      for (const s of all) if ('offline' in s) console.error(`termbus: ${s.machine} ${s.status === 'offline' ? 'offline — ' : ''}${s.error}`)
       return
     }
-    for (const l of formatSeatTable(reg, enriched, others)) console.log(l)
+    for (const l of formatSeatTable(reg, enriched, all)) console.log(l)
     if (enriched.some((p) => p.marked)) console.log('* marked with `termbus mark` (unmark: termbus unmark <target>)')
     return
   }
+  const enriched = await localPanes()
   if (values.json) {
     console.log(JSON.stringify(enriched, null, 2))
     return
@@ -123,6 +134,21 @@ export async function cmdList(argv: string[]): Promise<void> {
   console.log('LABEL      OCCUPANT  STATE   TTY        TITLE')
   for (const p of enriched) console.log(row(p, p.label))
   if (enriched.some((p) => p.marked)) console.log('* marked with `termbus mark` (unmark: termbus unmark <target>)')
+}
+
+/** A seat's failure, in the words `list` shows for it. */
+export function seatProblem(machine: string, message: string): SeatListing {
+  const why = classifyRemoteFailure(message)
+  return why
+    ? { machine, offline: true, status: why, error: seatStatusText(machine, why) }
+    : { machine, offline: true, status: 'error', error: message.split('\n')[0] }
+}
+
+/** The background service runs other code than this CLI (an update reached only one of them): say so. */
+async function warnServiceVersion(): Promise<void> {
+  const { serviceVersionMismatch } = await import('../service/version.js')
+  const w = await serviceVersionMismatch()
+  if (w) console.error(`termbus: ${w}`)
 }
 
 /**

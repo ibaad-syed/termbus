@@ -9,11 +9,15 @@ const panes: Pane[] = [
   { id: 'B', label: 'w1.t2.p1', title: 'zsh', tty: '/dev/ttys002', isSelf: false, windowIndex: 1, tabIndex: 2, paneIndex: 1 },
 ]
 const sent: Array<{ id: string; text: string }> = []
+let listFails: Error | null = null
 
 vi.mock('../src/backends/detect.js', () => ({
   detectBackend: () => ({
     name: 'fake',
-    listPanes: async () => panes,
+    listPanes: async () => {
+      if (listFails) throw listFails
+      return panes
+    },
     readScreen: async () => '> ',
     sendText: async (id: string, text: string) => void sent.push({ id, text }),
   }),
@@ -72,6 +76,7 @@ beforeEach(() => {
   vi.spyOn(process.stderr, 'write').mockImplementation((s) => (err.push(String(s)), true))
 })
 afterEach(() => {
+  listFails = null
   vi.restoreAllMocks()
   setRunnerForTests(null)
   process.env.TERMBUS_MACHINES_FILE = '/nonexistent/termbus-tests/machines.json'
@@ -180,6 +185,34 @@ describe('with machines', () => {
     await cmdList([])
     expect(out.some((l) => /^mini +offline +—/.test(l))).toBe(true)
     expect(calls).toHaveLength(1)
+  })
+
+  it('this seat blocked: one status row for it, the other seats still listed (text and --json)', async () => {
+    const { TermbusError } = await import('../src/core/errors.js')
+    listFails = new TermbusError(
+      `the termbus service on this Mac waited 20s for permission to control iTerm2 — on this Mac's screen, click Allow on '"node" wants to control iTerm2' …`,
+      7,
+    )
+    answer = () => ({
+      code: 0,
+      stdout: JSON.stringify([{ id: 'X', label: 'w2.t1.p1', title: 'codex there', tty: '/dev/ttys004', isSelf: false, occupant: 'codex', marked: false, state: 'idle' }]),
+      stderr: '',
+    })
+    await cmdList([])
+    expect(process.exitCode).toBeUndefined()
+    expect(out.some((l) => /^laptop +needs permission \(termbus service\) — on laptop's screen/.test(l))).toBe(true)
+    expect(out.some((l) => /^mini +mini:w2\.t1\.p1 +codex/.test(l))).toBe(true)
+
+    out.length = 0
+    err.length = 0
+    await cmdList(['--json'])
+    expect(JSON.parse(out.join('')).map((p: { target: string }) => p.target)).toEqual(['mini:w2.t1.p1'])
+    expect(err.some((l) => /laptop needs permission \(termbus service\)/.test(l))).toBe(true)
+  })
+
+  it('list --here (what another seat runs) still fails as a whole, so that seat can classify it', async () => {
+    listFails = new Error('boom')
+    await expect(cmdList(['--here'])).rejects.toThrow('boom')
   })
 
   it('list --here stays local', async () => {
