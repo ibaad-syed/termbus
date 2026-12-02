@@ -270,14 +270,44 @@ export type CommitState = 'contains' | 'present' | 'missing'
  */
 export const GIT_ENV = 'export GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes"; '
 
-const AUTH_FAILURE = /could not read Username|could not read Password|Authentication failed|Permission denied \(publickey|terminal prompts disabled|Host key verification failed|HTTP Basic: Access denied/i
+const AUTH_FAILURE = /could not read Username|could not read Password|Authentication failed|Permission denied \(publickey|terminal prompts disabled|HTTP Basic: Access denied/i
 
-export function gitAuthError(machine: string, stderr: string): TermbusError | null {
+/**
+ * Over a non-interactive SSH session git on the other Mac usually cannot use
+ * its credentials (the macOS keychain, gh's keyring token), so termbus never
+ * has it talk to GitHub: the commits are sent from this Mac over SSH instead.
+ * Any auth failure that is left is said in those terms.
+ */
+export function gitAuthError(machine: string, stderr: string, what: string): TermbusError | null {
   if (!AUTH_FAILURE.test(stderr)) return null
   return new TermbusError(
-    `git on ${machine} can't authenticate over SSH (${stderr.trim().split('\n').filter(Boolean).slice(-1)[0] ?? ''}). ` +
-      'On that Mac run `gh auth setup-git` (https) or use an SSH remote, then retry.',
+    `git on ${machine} can't reach GitHub without its keychain over SSH; termbus sends the commits itself, but ${what} ` +
+      `(${stderr.trim().split('\n').filter(Boolean).slice(-1)[0] ?? ''})`,
   )
+}
+
+/** ssh options for git's own transport from this Mac to the other: the ones termbus uses, first-contact keys accepted. */
+export function gitSshCommand(home: string): string {
+  return ['ssh', ...sshOptions(controlDir(home), { acceptNew: true })].map(shellQuote).join(' ')
+}
+
+/**
+ * Send the source commit into the target repo over SSH, as its
+ * `refs/remotes/origin/<branch>` (a remote-tracking ref of a non-bare repo
+ * is never checked out, so the push is allowed). The other Mac never needs
+ * GitHub credentials. Hooks are skipped: this is a copy, not a publish.
+ */
+export async function sendCommits(run: Runner, ops: SeatOps, git: GitPlan, dir: string, home: string): Promise<void> {
+  const entry = ops.reg.machines[ops.machine]
+  mkdirSync(controlDir(home), { recursive: true, mode: 0o700 })
+  const r = await run(
+    'git',
+    ['-C', git.top, 'push', '--no-verify', '--quiet', `${entry.ssh}:${dir}`, `+${git.sha}:refs/remotes/origin/${git.branch}`],
+    { timeoutMs: 15 * 60_000, env: { GIT_SSH_COMMAND: gitSshCommand(home), GIT_TERMINAL_PROMPT: '0' } },
+  )
+  if (r.code !== 0) {
+    throw new TermbusError(`sending the commits of ${git.branch} to ${ops.machine} over SSH failed: ${lastLine(r.stderr)}`)
+  }
 }
 
 async function commitState(ops: SeatOps, dir: string, sha: string): Promise<CommitState> {
@@ -370,7 +400,8 @@ export async function planBranch(ops: SeatOps, git: GitPlan, dstTop: string, hom
 /** One line for `--dry-run` and the report. */
 export function describeBranchPlan(p: BranchPlan, branch: string, machine: string): string {
   const lead = 'note' in p && p.note ? `${p.note}; ` : ''
-  const how = (c: CommitState) => (c === 'present' ? ' (the commit is already there: no fetch)' : c === 'missing' ? ' (after a fetch there)' : '')
+  const how = (c: CommitState) =>
+    c === 'present' ? ' (the commit is already there: no fetch)' : c === 'missing' ? ' (the commits sent from here over SSH; no fetch there)' : ''
   switch (p.kind) {
     case 'existing':
       if (p.onBranch && p.commit === 'contains') return `${p.dst} on ${machine} is already on ${branch} and up to date — nothing to fetch or check out`
@@ -381,22 +412,8 @@ export function describeBranchPlan(p: BranchPlan, branch: string, machine: strin
     case 'worktree-add':
       return `${lead}add worktree ${p.dst} for ${branch} from ${p.main} on ${machine}${p.localBranch ? '' : ' (new branch)'}${how(p.commit)}`
     case 'clone':
-      return `clone the repo into ${p.dst} on ${machine} (no copy of it there yet) and check out ${branch}`
+      return `clone the repo into ${p.dst} on ${machine} (no copy of it there yet; if GitHub can't be reached from there, set it up from here over SSH) and check out ${branch}`
   }
-}
-
-/** For --dry-run: when the plan needs the network there, can git on that Mac reach origin non-interactively? */
-export async function remoteGitAuthWarning(ops: SeatOps, p: BranchPlan, git: GitPlan): Promise<string | null> {
-  const needs = p.kind === 'clone' || p.commit === 'missing'
-  if (!needs) return null
-  const where = p.kind === 'clone' ? null : p.kind === 'worktree-add' || p.kind === 'other-worktree' ? p.main : p.dst
-  const cmd = where
-    ? `${GIT_ENV}git -C ${shellQuote(where)} ls-remote --heads origin ${shellQuote(git.branch)}`
-    : `${GIT_ENV}git ls-remote --heads ${shellQuote(git.remote)} ${shellQuote(git.branch)}`
-  const r = await onSeat(ops, cmd, 60_000)
-  if (r.code === 0) return null
-  const e = gitAuthError(ops.machine, r.stderr)
-  return e ? `warning: ${e.message}` : `warning: git on ${ops.machine} could not reach origin: ${lastLine(r.stderr)}`
 }
 
 /** Branches that are never pushed by `move`: they are shared, so work goes on a feature branch. */
@@ -469,23 +486,39 @@ export async function syncBranch(
   const sha = q(git.sha)
   const plan = await planBranch(ops, git, dstTop, o.home)
   const fail = (what: string, r: { stderr: string }): never => {
-    throw gitAuthError(ops.machine, r.stderr) ?? new TermbusError(`${what} on ${ops.machine} failed: ${lastLine(r.stderr)}`)
+    throw gitAuthError(ops.machine, r.stderr, `${what} failed`) ?? new TermbusError(`${what} on ${ops.machine} failed: ${lastLine(r.stderr)}`)
   }
-  /** fetch only when the commit is not there; no prompts; an auth failure says how to fix it */
-  const fetchIfMissing = async (dir: string, c: CommitState) => {
+  /** the commit not there yet: send it from here over SSH (the other Mac never asks GitHub) */
+  const sendIfMissing = async (dir: string, c: CommitState) => {
     if (c !== 'missing') return false
-    const f = await onSeat(ops, `${GIT_ENV}git -C ${q(dir)} fetch origin ${b}`, 5 * 60_000)
-    if (f.code !== 0) fail(`git fetch of ${git.branch}`, f)
+    await sendCommits(run, ops, git, dir, o.home)
+    log.push(`sent the commits of ${git.branch} to ${ops.machine} over SSH`)
     return true
   }
-  // after a fetch, the branch can track origin; without one, no network was needed
+  // once origin/<branch> exists there (sent, or fetched by a clone), the branch tracks it
   const track = (dir: string) => `(git -C ${q(dir)} branch --set-upstream-to=origin/${b} ${b} >/dev/null 2>&1 || true)`
   switch (plan.kind) {
     case 'clone': {
       const clone = await onSeat(ops, `${GIT_ENV}mkdir -p ${q(dirname(dstTop))} && git clone ${q(git.remote)} ${q(dstTop)}`, 10 * 60_000)
-      if (clone.code !== 0) fail('git clone', clone)
-      log.push(`cloned ${git.remote} into ${dstTop} on ${ops.machine}`)
-      const co = await onSeat(ops, `${GIT_ENV}cd ${q(dstTop)} && git checkout ${b} && git merge --ff-only ${sha}`, 5 * 60_000)
+      if (clone.code === 0) {
+        log.push(`cloned ${git.remote} into ${dstTop} on ${ops.machine}`)
+        await sendIfMissing(dstTop, await commitState(ops, dstTop, git.sha))
+      } else {
+        // GitHub not reachable from there without its keychain: build the repo from here
+        const init = await onSeat(
+          ops,
+          `test ! -e ${q(dstTop)} -o -z "$(ls -A ${q(dstTop)} 2>/dev/null)" && mkdir -p ${q(dstTop)} && git -C ${q(dstTop)} init -q && git -C ${q(dstTop)} remote add origin ${q(git.remote)}`,
+        )
+        if (init.code !== 0) fail(`setting up ${dstTop}`, init)
+        log.push(`git on ${ops.machine} could not clone from GitHub over SSH (${lastLine(clone.stderr)}); set up ${dstTop} from here instead`)
+        await sendCommits(run, ops, git, dstTop, o.home)
+        log.push(`sent the commits of ${git.branch} to ${ops.machine} over SSH`)
+      }
+      const co = await onSeat(
+        ops,
+        `cd ${q(dstTop)} && (git checkout -q ${b} 2>/dev/null || git checkout -q -b ${b} ${sha}) && git merge --ff-only ${sha} && ${track(dstTop)}`,
+        5 * 60_000,
+      )
       if (co.code !== 0) fail(`checking out ${git.branch}`, co)
       log.push(`checked out ${git.branch} in ${dstTop} on ${ops.machine}`)
       return { log, dst: dstTop }
@@ -497,14 +530,14 @@ export async function syncBranch(
       }
       const st = await onSeat(ops, `git -C ${q(dstTop)} status --porcelain`)
       if (st.stdout.trim()) throw new TermbusError(`${dstTop} on ${ops.machine} has uncommitted changes — commit or stash them there first`)
-      const fetched = await fetchIfMissing(dstTop, plan.commit)
+      const sent = await sendIfMissing(dstTop, plan.commit)
       const co = await onSeat(
         ops,
-        `${GIT_ENV}cd ${q(dstTop)} && (git checkout ${b} 2>/dev/null || git checkout -b ${b} ${sha}) && git merge --ff-only ${sha}${fetched ? ` && ${track(dstTop)}` : ''}`,
+        `cd ${q(dstTop)} && (git checkout ${b} 2>/dev/null || git checkout -b ${b} ${sha}) && git merge --ff-only ${sha}${sent ? ` && ${track(dstTop)}` : ''}`,
         5 * 60_000,
       )
       if (co.code !== 0) fail(`checking out ${git.branch}`, co)
-      log.push(`${plan.onBranch ? 'fast-forwarded' : 'checked out'} ${git.branch} in ${dstTop} on ${ops.machine}${fetched ? '' : ' (no fetch needed)'}`)
+      log.push(`${plan.onBranch ? 'fast-forwarded' : 'checked out'} ${git.branch} in ${dstTop} on ${ops.machine}`)
       return { log, dst: dstTop }
     }
     case 'other-worktree': {
@@ -513,12 +546,12 @@ export async function syncBranch(
         log.push(`${git.branch} is already checked out and up to date in ${plan.dst} on ${ops.machine} — using that folder`)
         return { log, dst: plan.dst }
       }
-      await fetchIfMissing(plan.main, plan.commit)
+      await sendIfMissing(plan.main, plan.commit)
       const st = await onSeat(ops, `git -C ${q(plan.dst)} status --porcelain`)
       if (st.stdout.trim()) {
         log.push(`${git.branch} is already checked out in ${plan.dst} on ${ops.machine} — using that folder; it has uncommitted changes, so it was NOT fast-forwarded`)
       } else {
-        const ff = await onSeat(ops, `${GIT_ENV}git -C ${q(plan.dst)} merge --ff-only ${sha}`, 5 * 60_000)
+        const ff = await onSeat(ops, `git -C ${q(plan.dst)} merge --ff-only ${sha}`, 5 * 60_000)
         if (ff.code !== 0) fail(`fast-forwarding ${plan.dst}`, ff)
         log.push(`${git.branch} is already checked out in ${plan.dst} on ${ops.machine} — using that folder (fast-forwarded)`)
       }
@@ -526,11 +559,11 @@ export async function syncBranch(
     }
     case 'worktree-add': {
       if (plan.note) log.push(plan.note)
-      const fetched = await fetchIfMissing(plan.main, plan.commit)
+      const sent = await sendIfMissing(plan.main, plan.commit)
       const add = plan.localBranch
         ? `git worktree add ${q(plan.dst)} ${b} && git -C ${q(plan.dst)} merge --ff-only ${sha}`
-        : `git worktree add -b ${b} ${q(plan.dst)} ${sha}${fetched ? ` && ${track(plan.dst)}` : ''}`
-      const r = await onSeat(ops, `${GIT_ENV}cd ${q(plan.main)} && mkdir -p ${q(dirname(plan.dst))} && ${add}`, 5 * 60_000)
+        : `git worktree add -b ${b} ${q(plan.dst)} ${sha}${sent ? ` && ${track(plan.dst)}` : ''}`
+      const r = await onSeat(ops, `cd ${q(plan.main)} && mkdir -p ${q(dirname(plan.dst))} && ${add}`, 5 * 60_000)
       if (r.code !== 0) fail(`git worktree add for ${git.branch}`, r)
       log.push(`added worktree ${plan.dst} for ${git.branch} from ${plan.main} on ${ops.machine}`)
       return { log, dst: plan.dst }
