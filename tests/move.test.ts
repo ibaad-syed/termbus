@@ -69,8 +69,8 @@ describe('carryAgents', () => {
   const reg: Registry = { v: 1, self: { name: 'laptop', seat: 'al@laptop' }, machines: { mini: { ssh: 'bo@mini', home: '/Users/bo' } } }
 
   interface Target {
-    /** folders on the target that are git checkouts (path → its toplevel) */
-    checkouts: Record<string, string>
+    /** folders on the target that are git checkouts: their branch, and their main checkout when linked */
+    checkouts: Record<string, { branch: string; main?: string }>
     /** `git worktree list --porcelain` of the main checkout */
     worktrees?: string
     localBranch?: boolean
@@ -85,6 +85,10 @@ describe('carryAgents', () => {
       worktree?: boolean
       /** the agent runs in this subfolder of the repo */
       sub?: string
+      /** the source branch (default feat/x) and what origin knows */
+      branch?: string
+      ahead?: number | 'new'
+      defaultBranch?: string
       target?: (h: string) => Target
     } = {},
   ) {
@@ -96,7 +100,8 @@ describe('carryAgents', () => {
     put(join(claudeRoot, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'), `${SID}.jsonl`), `${JSON.stringify({ cwd })}\n`)
     put(join(claudeRoot, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'), 'memory', 'MEMORY.md'), '- x')
     const dst = (p: string) => `/Users/bo${p.slice(h.length)}`
-    const target: Target = opts.target ? opts.target(h) : { checkouts: { [dst(top)]: dst(top) } }
+    const branch = opts.branch ?? 'feat/x'
+    const target: Target = opts.target ? opts.target(h) : { checkouts: { [dst(top)]: { branch } } }
     const calls: string[] = []
     const staged: Record<string, string> = {}
     const run: Runner = async (file, args) => {
@@ -108,7 +113,11 @@ describe('carryAgents', () => {
           const gitDir = opts.worktree ? `${mainTop}/.git/worktrees/feat` : `${mainTop}/.git`
           return { code: 0, stdout: `${gitDir}\n${mainTop}/.git\n`, stderr: '' }
         }
-        if (args.includes('--abbrev-ref')) return { code: 0, stdout: 'feat/x\n', stderr: '' }
+        if (args.includes('--abbrev-ref')) return { code: 0, stdout: `${branch}\n`, stderr: '' }
+        if (args.includes('symbolic-ref')) return { code: 0, stdout: `refs/remotes/origin/${opts.defaultBranch ?? 'main'}\n`, stderr: '' }
+        if (args.includes('fetch')) return { code: opts.ahead === 'new' ? 128 : 0, stdout: '', stderr: '' }
+        if (args.includes('--verify')) return { code: opts.ahead === 'new' ? 1 : 0, stdout: '', stderr: '' }
+        if (args.includes('rev-list')) return { code: 0, stdout: `${opts.ahead ?? 1}\n`, stderr: '' }
         if (args.includes('get-url')) return { code: 0, stdout: 'git@github.com:o/x.git\n', stderr: '' }
         if (args.includes('--porcelain')) return { code: 0, stdout: opts.dirty ? ' M a.ts\n' : '', stderr: '' }
         if (args.includes('push')) return { code: 0, stdout: '', stderr: '' }
@@ -116,10 +125,14 @@ describe('carryAgents', () => {
       if (file === 'ssh') {
         const cmd = args[args.length - 1]
         if (cmd.includes('shasum')) return { code: 0, stdout: opts.remoteHas === 'other' ? 'abc\n' : 'none\n', stderr: '' }
-        const probe = cmd.match(/^if \[ -e (\S+) \]; then t=\$\(git -C/)
+        const probe = cmd.match(/^if \[ -e (\S+) \]; then if t=\$\(git -C/)
         if (probe) {
           const p = probe[1].replace(/^'|'$/g, '')
-          return { code: 0, stdout: target.checkouts[p] ? `GIT ${target.checkouts[p]}\n` : 'MISSING\n', stderr: '' }
+          const c = target.checkouts[p]
+          if (!c) return { code: 0, stdout: 'MISSING\n', stderr: '' }
+          const common = `${c.main ?? p}/.git`
+          const gitDir = c.main ? `${common}/worktrees/${p.split('/').pop()}` : common
+          return { code: 0, stdout: `GIT ${p}\nBRANCH ${c.branch}\nDIRS ${gitDir} ${common} \n${target.dirty?.includes(p) ? 'DIRTY\n' : ''}`, stderr: '' }
         }
         if (cmd.endsWith('worktree list --porcelain')) return { code: 0, stdout: target.worktrees ?? '', stderr: '' }
         if (cmd.includes('show-ref --verify')) return { code: 0, stdout: target.localBranch ? 'yes\n' : 'no\n', stderr: '' }
@@ -152,7 +165,7 @@ describe('carryAgents', () => {
       worktree: true,
       target: (h) => {
         const main = `/Users/bo${`${h}/code/x`.slice(h.length)}`
-        return { checkouts: { [main]: main }, worktrees: `worktree ${main}\nHEAD 1\nbranch refs/heads/main\n\n` }
+        return { checkouts: { [main]: { branch: 'main' } }, worktrees: `worktree ${main}\nHEAD 1\nbranch refs/heads/main\n\n` }
       },
     })
     const { moved } = await carryAgents(t.ctx, [{ kind: 'claude', sessionId: SID, cwd: t.cwd, command: 'claude' }], { failFast: true })
@@ -169,7 +182,7 @@ describe('carryAgents', () => {
       worktree: true,
       target: (h) => {
         const main = `/Users/bo${`${h}/code/x`.slice(h.length)}`
-        return { checkouts: { [main]: main }, worktrees: `worktree ${main}\nHEAD 1\nbranch refs/heads/main\n`, localBranch: true }
+        return { checkouts: { [main]: { branch: 'main' } }, worktrees: `worktree ${main}\nHEAD 1\nbranch refs/heads/main\n`, localBranch: true }
       },
     })
     await carryAgents(t.ctx, [{ kind: 'claude', sessionId: SID, cwd: t.cwd, command: 'claude' }], { failFast: true })
@@ -186,7 +199,7 @@ describe('carryAgents', () => {
         const main = `/Users/bo${`${h}/code/x`.slice(h.length)}`
         other = `${main}/.claude/worktrees/elsewhere`
         return {
-          checkouts: { [main]: main },
+          checkouts: { [main]: { branch: 'main' } },
           worktrees: `worktree ${main}\nHEAD 1\nbranch refs/heads/main\n\nworktree ${other}\nHEAD 2\nbranch refs/heads/feat/x\n\n`,
         }
       },
@@ -208,7 +221,7 @@ describe('carryAgents', () => {
       target: (h) => {
         const main = `/Users/bo${`${h}/code/x`.slice(h.length)}`
         other = `${main}/wt2`
-        return { checkouts: { [main]: main }, worktrees: `worktree ${other}\nHEAD 2\nbranch refs/heads/feat/x\n`, dirty: [other] }
+        return { checkouts: { [main]: { branch: 'main' } }, worktrees: `worktree ${other}\nHEAD 2\nbranch refs/heads/feat/x\n`, dirty: [other] }
       },
     })
     const { moved } = await carryAgents(t.ctx, [{ kind: 'claude', sessionId: SID, cwd: t.cwd, command: 'claude' }], { failFast: true })
@@ -227,17 +240,106 @@ describe('carryAgents', () => {
     }
   })
 
+  describe('safe push', () => {
+    const go = async (o: Parameters<typeof setup>[0]) => {
+      const t = setup(o)
+      const r = carryAgents(t.ctx, [{ kind: 'claude', sessionId: SID, cwd: t.cwd, command: 'claude' }], { failFast: true })
+      return { t, r }
+    }
+    it('a feature branch ahead of origin is pushed; one origin already has is not', async () => {
+      const a = await go({ ahead: 2 })
+      await a.r
+      expect(a.t.calls).toContain(`git -C ${a.t.top} push -u origin feat/x`)
+      expect(a.t.calls).toContain(`git -C ${a.t.top} rev-list --count origin/feat/x..feat/x`)
+      const b = await go({ ahead: 0 })
+      await b.r
+      expect(b.t.calls.some((c) => c.includes('push -u'))).toBe(false)
+      expect(b.t.log).toContain('  git: feat/x is already on origin')
+      const n = await go({ ahead: 'new' })
+      await n.r
+      expect(n.t.calls).toContain(`git -C ${n.t.top} push -u origin feat/x`)
+    })
+    it('the default branch, not ahead: no push, "already on origin"', async () => {
+      const { t, r } = await go({ branch: 'main', ahead: 0 })
+      await r
+      expect(t.calls.some((c) => c.includes('push -u'))).toBe(false)
+      expect(t.log).toContain('  git: main is already on origin (not pushed: shared branch)')
+    })
+    it('a shared branch ahead of origin is refused: commit to a feature branch first', async () => {
+      for (const [branch, def] of [['main', 'main'], ['dev', 'main'], ['master', 'main'], ['trunk', 'trunk']]) {
+        const { t, r } = await go({ branch, ahead: 3, defaultBranch: def })
+        await expect(r).rejects.toThrow(/shared branch and has 3 commits origin does not have .*Commit to a feature branch first/)
+        expect(t.calls.some((c) => c.includes('push -u') || c.startsWith('rsync'))).toBe(false)
+      }
+    })
+  })
+
+  describe('never switch the branch of the target’s main checkout', () => {
+    it('the main checkout is on another branch: a worktree beside it, no checkout there', async () => {
+      // source: the laptop's main checkout on main; target: mini's checkout on dev
+      const t = setup({ branch: 'main', ahead: 0, sub: 'apps/server', target: (h) => ({ checkouts: { [`/Users/bo${`${h}/code/x`.slice(h.length)}`]: { branch: 'dev' } } }) })
+      const { moved } = await carryAgents(t.ctx, [{ kind: 'claude', sessionId: SID, cwd: t.cwd, command: 'claude' }], { failFast: true })
+      const main = t.dst(t.mainTop)
+      const wt = `${main}/.worktrees/main`
+      expect(moved[0].dstCwd).toBe(`${wt}/apps/server`)
+      expect(t.remote().some((c) => c.includes('git checkout'))).toBe(false)
+      expect(t.remote()).toContain(`cd ${main} && git fetch origin main && mkdir -p ${main}/.worktrees && git worktree add --track -b main ${wt} origin/main`)
+      expect(t.log).toContain("  git: mini's x is on dev, so it is left alone")
+      const enc = `${wt}/apps/server`.replace(/[^a-zA-Z0-9]/g, '-')
+      expect(Object.keys(t.staged)).toContain(`.claude/projects/${enc}/${SID}.jsonl`)
+      expect(Object.keys(t.staged).some((k) => k.startsWith(`.claude/projects/${enc}/memory/`))).toBe(true)
+    })
+    it('dry run says so', async () => {
+      const t = setup({ branch: 'feat/y', target: (h) => ({ checkouts: { [`/Users/bo${`${h}/code/x`.slice(h.length)}`]: { branch: 'dev' } } }) })
+      await carryAgents({ ...t.ctx, dryRun: true }, [{ kind: 'claude', sessionId: SID, cwd: t.cwd, command: 'claude' }], { failFast: true })
+      const main = t.dst(t.mainTop)
+      expect(t.log).toContain(`  git: push feat/y (1 commit ahead of origin), then mini's x is on dev, so it is left alone; add worktree ${main}/.worktrees/feat-y for feat/y from ${main} on mini (new branch tracking origin/feat/y)`)
+    })
+    it('a worktree there already has the branch: that one is used', async () => {
+      const t = setup({
+        target: (h) => {
+          const main = `/Users/bo${`${h}/code/x`.slice(h.length)}`
+          return { checkouts: { [main]: { branch: 'dev' } }, worktrees: `worktree ${main}\nbranch refs/heads/dev\n\nworktree ${main}/.worktrees/feat-x\nbranch refs/heads/feat/x\n` }
+        },
+      })
+      const { moved } = await carryAgents(t.ctx, [{ kind: 'claude', sessionId: SID, cwd: t.cwd, command: 'claude' }], { failFast: true })
+      expect(moved[0].dstCwd).toBe(`${t.dst(t.mainTop)}/.worktrees/feat-x`)
+      expect(t.remote().some((c) => c.includes('git checkout') || c.includes('worktree add'))).toBe(false)
+    })
+    it('already on the branch there: unchanged (checkout + fast-forward in place)', async () => {
+      const t = setup()
+      const { moved } = await carryAgents(t.ctx, [{ kind: 'claude', sessionId: SID, cwd: t.cwd, command: 'claude' }], { failFast: true })
+      expect(moved[0].dstCwd).toBe(t.dst(t.top))
+      expect(t.remote().some((c) => c.startsWith(`cd ${t.dst(t.top)} && git fetch origin feat/x && (git checkout feat/x`))).toBe(true)
+      expect(t.remote().some((c) => c.includes('worktree'))).toBe(false)
+    })
+    it('a clean linked worktree at the mapped path (made for this work) may be switched to the branch', async () => {
+      const t = setup({
+        worktree: true,
+        target: (h) => {
+          const main = `/Users/bo${`${h}/code/x`.slice(h.length)}`
+          return { checkouts: { [`${main}/.worktrees/feat`]: { branch: 'old', main } } }
+        },
+      })
+      const { moved } = await carryAgents(t.ctx, [{ kind: 'claude', sessionId: SID, cwd: t.cwd, command: 'claude' }], { failFast: true })
+      expect(moved[0].dstCwd).toBe(t.dst(t.top))
+      expect(t.remote().some((c) => c.includes('(git checkout feat/x'))).toBe(true)
+    })
+  })
+
   it('--dry-run says which it would do, with read-only probes only', async () => {
     const t = setup({
       worktree: true,
       target: (h) => {
         const main = `/Users/bo${`${h}/code/x`.slice(h.length)}`
-        return { checkouts: { [main]: main }, worktrees: `worktree ${main}\nbranch refs/heads/main\n` }
+        return { checkouts: { [main]: { branch: 'main' } }, worktrees: `worktree ${main}\nbranch refs/heads/main\n` }
       },
     })
     await carryAgents({ ...t.ctx, dryRun: true }, [{ kind: 'claude', sessionId: SID, cwd: t.cwd, command: 'claude' }], { failFast: true })
-    expect(t.log.some((l) => l.includes(`git: push feat/x, then add a worktree ${t.dst(t.top)} for feat/x from ${t.dst(t.mainTop)} on mini (new branch tracking origin/feat/x)`))).toBe(true)
-    expect(t.calls.some((c) => c.startsWith('rsync') || c.includes('push -u') || c.includes('worktree add') || c.includes('clone') || c.includes('fetch'))).toBe(false)
+    expect(t.log).toContain(`  git: push feat/x (1 commit ahead of origin), then add worktree ${t.dst(t.top)} for feat/x from ${t.dst(t.mainTop)} on mini (new branch tracking origin/feat/x)`)
+    // only read-only probes there; here, at most a fetch to measure "ahead"
+    expect(t.calls.some((c) => c.startsWith('rsync') || c.includes('push -u') || c.includes('worktree add') || c.includes('clone'))).toBe(false)
+    expect(t.remote().some((c) => c.includes('fetch') || c.includes('merge'))).toBe(false)
   })
 
   it('pushes the branch, checks it out there, copies transcript and memory, maps paths', async () => {
@@ -290,7 +392,8 @@ describe('carryAgents', () => {
   it('dry run copies and pushes nothing', async () => {
     const { cwd, calls, ctx } = setup()
     await carryAgents({ ...ctx, dryRun: true }, [{ kind: 'claude', sessionId: SID, cwd, command: 'claude' }], { failFast: true })
-    expect(calls.some((c) => c.startsWith('rsync') || c.includes('push') || c.includes('fetch') || c.includes('git clone') || c.includes('merge'))).toBe(false)
+    expect(calls.some((c) => c.startsWith('rsync') || c.includes('push -u') || c.includes('git clone') || c.includes('merge'))).toBe(false)
+    expect(calls.filter((c) => c.startsWith('ssh')).some((c) => c.includes('fetch'))).toBe(false)
   })
 })
 

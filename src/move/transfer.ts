@@ -257,52 +257,113 @@ export type BranchPlan =
   /** the mapped folder is already a checkout: refuse if dirty, fetch, check out, fast-forward (as always) */
   | { kind: 'existing'; dst: string }
   /** a worktree on the target already has the branch: use that folder */
-  | { kind: 'other-worktree'; dst: string; main: string }
+  | { kind: 'other-worktree'; dst: string; main: string; note?: string }
   /** add a worktree from the target's main checkout */
-  | { kind: 'worktree-add'; dst: string; main: string; localBranch: boolean }
+  | { kind: 'worktree-add'; dst: string; main: string; localBranch: boolean; note?: string }
   /** the target has no copy of the repo: clone it */
   | { kind: 'clone'; dst: string }
 
-/** `GIT <toplevel>`, `NOTGIT` (exists, not a checkout) or `MISSING`. */
-async function probeCheckout(ops: SeatOps, dir: string): Promise<{ state: 'git'; top: string } | { state: 'notgit' | 'missing' }> {
+export type CheckoutProbe =
+  | { state: 'git'; top: string; branch: string; dirty: boolean; /** set for a linked worktree */ linkedMain: string | null; /** the repo's main checkout */ main: string }
+  | { state: 'notgit' | 'missing' }
+
+/** One ssh call: is `dir` a checkout, on which branch, clean, a linked worktree (and of which main checkout)? */
+async function probeCheckout(ops: SeatOps, dir: string): Promise<CheckoutProbe> {
   const q = shellQuote(dir)
-  const r = await onSeat(ops, `if [ -e ${q} ]; then t=$(git -C ${q} rev-parse --show-toplevel 2>/dev/null) && echo "GIT $t" || echo NOTGIT; else echo MISSING; fi`)
-  const out = r.stdout.trim()
-  if (out.startsWith('GIT ')) return { state: 'git', top: out.slice(4) }
-  return { state: out === 'NOTGIT' ? 'notgit' : 'missing' }
+  const r = await onSeat(
+    ops,
+    `if [ -e ${q} ]; then if t=$(git -C ${q} rev-parse --show-toplevel 2>/dev/null); then echo "GIT $t"; ` +
+      `echo "BRANCH $(git -C ${q} rev-parse --abbrev-ref HEAD 2>/dev/null)"; ` +
+      `echo "DIRS $(git -C ${q} rev-parse --path-format=absolute --git-dir --git-common-dir 2>/dev/null | tr '\\n' ' ')"; ` +
+      `[ -n "$(git -C ${q} status --porcelain 2>/dev/null)" ] && echo DIRTY; true; else echo NOTGIT; fi; else echo MISSING; fi`,
+  )
+  const out = r.stdout
+  const top = out.match(/^GIT (.+)$/m)?.[1]
+  if (top === undefined) return { state: out.trim() === 'NOTGIT' ? 'notgit' : 'missing' }
+  const [gitDir, commonDir] = (out.match(/^DIRS (.*)$/m)?.[1] ?? '').trim().split(/\s+/)
+  const linkedMain = gitDir && commonDir && gitDir !== commonDir && basename(commonDir) === '.git' ? dirname(commonDir) : null
+  return { state: 'git', top, branch: out.match(/^BRANCH (.*)$/m)?.[1]?.trim() ?? '', dirty: /^DIRTY$/m.test(out), linkedMain, main: linkedMain ?? top }
 }
 
+/** Where a new worktree for `branch` goes in a main checkout: `<main>/.worktrees/feat-x`. */
+export function worktreeFolder(main: string, branch: string): string {
+  return `${main}/.worktrees/${branch.replace(/\//g, '-')}`
+}
+
+/** The worktree that has the branch, or a new one from `main` at `dst`. */
+async function worktreePlan(ops: SeatOps, branch: string, main: string, dst: string, note?: string): Promise<BranchPlan> {
+  const q = shellQuote(main)
+  const list = await onSeat(ops, `git -C ${q} worktree list --porcelain`)
+  const holder = parseWorktreeList(list.stdout).find((w) => w.branch === branch)
+  if (holder) return { kind: 'other-worktree', dst: holder.path, main, ...(note ? { note } : {}) }
+  const local = await onSeat(ops, `git -C ${q} show-ref --verify --quiet ${shellQuote(`refs/heads/${branch}`)} && echo yes || echo no`)
+  return { kind: 'worktree-add', dst, main, localBranch: local.stdout.trim() === 'yes', ...(note ? { note } : {}) }
+}
+
+/**
+ * Where the branch lands on the target. Never switches the branch of a folder
+ * other agents may be working in: the mapped folder is used only when it is
+ * already on the branch, or is a clean linked worktree (made for this work).
+ * A main checkout on another branch gets a worktree beside it instead.
+ */
 export async function planBranch(ops: SeatOps, git: GitPlan, dstTop: string, home: string): Promise<BranchPlan> {
   const here = await probeCheckout(ops, dstTop)
-  if (here.state === 'git') return { kind: 'existing', dst: dstTop }
   if (here.state === 'notgit') throw new TermbusError(`${dstTop} exists on ${ops.machine} but is not a git checkout — move it aside first`)
+  if (here.state === 'git') {
+    if (here.branch === git.branch || (here.linkedMain !== null && !here.dirty)) return { kind: 'existing', dst: dstTop }
+    const note = `${ops.machine}'s ${basename(here.top)} is on ${here.branch || 'a detached HEAD'}${here.dirty ? ' with uncommitted changes' : ''}, so it is left alone`
+    return worktreePlan(ops, git.branch, here.main, worktreeFolder(here.main, git.branch), note)
+  }
   if (git.mainTop) {
     const main = mapPath(git.mainTop, home, ops.reg.machines[ops.machine].home)
     const m = await probeCheckout(ops, main)
-    if (m.state === 'git') {
-      const q = shellQuote(main)
-      const list = await onSeat(ops, `git -C ${q} worktree list --porcelain`)
-      const holder = parseWorktreeList(list.stdout).find((w) => w.branch === git.branch)
-      if (holder) return { kind: 'other-worktree', dst: holder.path, main }
-      const local = await onSeat(ops, `git -C ${q} show-ref --verify --quiet ${shellQuote(`refs/heads/${git.branch}`)} && echo yes || echo no`)
-      return { kind: 'worktree-add', dst: dstTop, main, localBranch: local.stdout.trim() === 'yes' }
-    }
+    if (m.state === 'git') return worktreePlan(ops, git.branch, m.main, dstTop)
   }
   return { kind: 'clone', dst: dstTop }
 }
 
 /** One line for `--dry-run` and the report. */
 export function describeBranchPlan(p: BranchPlan, branch: string, machine: string): string {
+  const lead = 'note' in p && p.note ? `${p.note}; ` : ''
   switch (p.kind) {
     case 'existing':
       return `check out ${branch} in ${p.dst} on ${machine} (fast-forward; refused if it has uncommitted changes)`
     case 'other-worktree':
-      return `${branch} is already checked out in ${p.dst} on ${machine} — use that folder (fast-forward if it has no uncommitted changes)`
+      return `${lead}${branch} is already checked out in ${p.dst} on ${machine} — use that folder (fast-forward if it has no uncommitted changes)`
     case 'worktree-add':
-      return `add a worktree ${p.dst} for ${branch} from ${p.main} on ${machine}${p.localBranch ? '' : ` (new branch tracking origin/${branch})`}`
+      return `${lead}add worktree ${p.dst} for ${branch} from ${p.main} on ${machine}${p.localBranch ? '' : ` (new branch tracking origin/${branch})`}`
     case 'clone':
       return `clone the repo into ${p.dst} on ${machine} (no copy of it there yet) and check out ${branch}`
   }
+}
+
+/** Branches that are never pushed by `move`: they are shared, so work goes on a feature branch. */
+export const PROTECTED_BRANCHES = ['main', 'master', 'dev']
+
+export type PushDecision = { push: boolean; line: string }
+
+/**
+ * Push only what origin does not have yet, and never a shared branch: the
+ * default branch, main, master or dev. Fetches the branch first so "ahead"
+ * is measured against origin as it is now.
+ */
+export async function pushDecision(run: Runner, git: GitPlan): Promise<PushDecision> {
+  const g = (args: string[], timeoutMs = 30_000) => run('git', ['-C', git.top, ...args], { timeoutMs })
+  const head = await g(['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'])
+  const defaultBranch = head.code === 0 ? head.stdout.trim().replace(/^refs\/remotes\/origin\//, '') : null
+  const shared = PROTECTED_BRANCHES.includes(git.branch) || git.branch === defaultBranch
+  await g(['fetch', 'origin', git.branch], 120_000) // fails for a branch origin does not have: that is fine
+  const onOrigin = (await g(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${git.branch}`])).code === 0
+  const ahead = onOrigin ? Number((await g(['rev-list', '--count', `origin/${git.branch}..${git.branch}`])).stdout.trim()) || 0 : null
+  if (shared) {
+    if (ahead === 0) return { push: false, line: `${git.branch} is already on origin (not pushed: shared branch)` }
+    throw new TermbusError(
+      `${git.branch} is a shared branch and ${ahead === null ? 'is not on origin' : `has ${ahead} commit${ahead === 1 ? '' : 's'} origin does not have`} — ` +
+        'termbus move never pushes it. Commit to a feature branch first (git switch -c <name>), then move',
+    )
+  }
+  if (ahead === 0) return { push: false, line: `${git.branch} is already on origin` }
+  return { push: true, line: ahead === null ? `push ${git.branch} (new on origin)` : `push ${git.branch} (${ahead} commit${ahead === 1 ? '' : 's'} ahead of origin)` }
 }
 
 /** The refusals that hold whatever the target looks like. */
@@ -335,9 +396,12 @@ export async function syncBranch(
   o: { allowDirty?: boolean; home: string },
 ): Promise<{ log: string[]; dst: string }> {
   const log = checkSource(git, ops.machine, o)
-  const push = await run('git', ['-C', git.top, 'push', '-u', 'origin', git.branch], { timeoutMs: 120_000 })
-  if (push.code !== 0) throw new TermbusError(`git push of ${git.branch} failed: ${lastLine(push.stderr)}`)
-  log.push(`pushed ${git.branch}`)
+  const decision = await pushDecision(run, git)
+  if (decision.push) {
+    const push = await run('git', ['-C', git.top, 'push', '-u', 'origin', git.branch], { timeoutMs: 120_000 })
+    if (push.code !== 0) throw new TermbusError(`git push of ${git.branch} failed: ${lastLine(push.stderr)}`)
+    log.push(`pushed ${git.branch}`)
+  } else log.push(decision.line)
   const q = shellQuote
   const b = q(git.branch)
   const plan = await planBranch(ops, git, dstTop, o.home)
@@ -366,6 +430,7 @@ export async function syncBranch(
       return { log, dst: dstTop }
     }
     case 'other-worktree': {
+      if (plan.note) log.push(plan.note)
       const f = await onSeat(ops, `git -C ${q(plan.main)} fetch origin ${b}`, 5 * 60_000)
       if (f.code !== 0) fail(`git fetch of ${git.branch}`, f)
       const st = await onSeat(ops, `git -C ${q(plan.dst)} status --porcelain`)
@@ -379,6 +444,7 @@ export async function syncBranch(
       return { log, dst: plan.dst }
     }
     case 'worktree-add': {
+      if (plan.note) log.push(plan.note)
       const add = plan.localBranch
         ? `git worktree add ${q(plan.dst)} ${b} && git -C ${q(plan.dst)} merge --ff-only origin/${b}`
         : `git worktree add --track -b ${b} ${q(plan.dst)} origin/${b}`

@@ -10,6 +10,7 @@ import {
   describeBranchPlan,
   localGit,
   planBranch,
+  pushDecision,
   mapPath,
   sendProjectMemory,
   sendTranscript,
@@ -91,8 +92,9 @@ export async function carryAgents(
           try {
             if (ctx.dryRun) {
               checkSource(git, ctx.machine, { allowDirty: ctx.allowDirty })
+              const push = await pushDecision(ctx.run, git)
               const plan = await planBranch(ops, git, dstTop, ctx.home)
-              ctx.log(`  git: push ${git.branch}, then ${describeBranchPlan(plan, git.branch, ctx.machine)}`)
+              ctx.log(`  git: ${push.line}, then ${describeBranchPlan(plan, git.branch, ctx.machine)}`)
               state = { ok: true, dst: plan.dst }
             } else {
               const r = await syncBranch(ops, ctx.run, git, dstTop, { allowDirty: ctx.allowDirty, home: ctx.home })
