@@ -62,6 +62,10 @@ export interface AgentDef {
   transcript: TranscriptSource
   /** the composer accepts a message mid-turn and handles it itself */
   nativeQueue: boolean
+  /** the TUI turns on bracketed paste: text written between ESC[200~ and
+   * ESC[201~ arrives as one paste. Without it, a long write reaches the TUI in
+   * chunks and Claude Code keeps only the tail (seen live with ~1.5k chars). */
+  bracketedPaste?: boolean
   resume?: ResumeDef
   builtin: boolean
 }
@@ -75,6 +79,7 @@ const CLAUDE: AgentDef = {
   builtin: true,
   transcript: 'claude',
   nativeQueue: true,
+  bracketedPaste: true,
   screen: {
     busy: [/esc to interrupt/i, /ctrl\+c to stop/i, /[✻✽✶✢]\s+\S+ing…/],
     prompt: [/[❯›]\s*\d+\.\s/, /enter to confirm/i, /do you want to (proceed|make|create|allow)/i],
@@ -127,6 +132,7 @@ const CODEX: AgentDef = {
   builtin: true,
   transcript: 'codex',
   nativeQueue: true,
+  bracketedPaste: true,
   screen: {
     busy: [/esc to interrupt/i, /▌\s*Working/i],
     // codex renders its selector as › (single right angle), not ❯ — seen live on
@@ -326,6 +332,7 @@ export function parseAgentEntry(raw: unknown, taken: Set<string>): AgentDef | { 
   const never = (e.commands as string[]).filter((c) => isNeverAgentCommand(c))
   if (never.length) return { error: `${where}: ${never.join(', ')} is a shell/interpreter/wrapper, not an agent TUI` }
   if (e.nativeQueue !== undefined && typeof e.nativeQueue !== 'boolean') return { error: `${where}: nativeQueue must be true or false` }
+  if (e.bracketedPaste !== undefined && typeof e.bracketedPaste !== 'boolean') return { error: `${where}: bracketedPaste must be true or false` }
   try {
     const busy = compile(e.busy, `${where} busy`)
     const prompt = compile(e.prompt, `${where} prompt`)
@@ -340,6 +347,7 @@ export function parseAgentEntry(raw: unknown, taken: Set<string>): AgentDef | { 
       builtin: false,
       transcript: 'screen',
       nativeQueue: e.nativeQueue === true,
+      bracketedPaste: e.bracketedPaste === true,
       screen: { busy, prompt, idle },
     }
   } catch (err) {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ensureDeliverable, paneBusy, resolveMode, waitForIdle, type DeliveryDeps } from '../src/core/delivery.js'
+import { composerText, ensureDeliverable, paneBusy, resolveMode, waitForIdle, type DeliveryDeps } from '../src/core/delivery.js'
 import { AwaitingInputError, BusyPaneError, TermbusError, WaitTimeoutError } from '../src/core/errors.js'
 import type { Backend, Occupant, Pane } from '../src/core/types.js'
 
@@ -163,5 +163,21 @@ describe('awaiting-input handling', () => {
   it('force ignores the dialog', async () => {
     const r = await ensureDeliverable(deps(fakeBackend([PROMPT_SCREEN])), PANE, claude(), 'force', opts)
     expect(r.outcome).toBe('idle')
+  })
+})
+
+describe('composerText', () => {
+  it('wraps a long message for claude as one bracketed paste, so its start is not lost', () => {
+    const long = 'START ' + 'x'.repeat(1500)
+    expect(composerText('claude', long)).toBe(`\u001b[200~${long}\u001b[201~`)
+  })
+
+  it('removes paste markers inside the text so it cannot end the paste early', () => {
+    expect(composerText('codex', 'a\u001b[201~b\u001b[200~c')).toBe('\u001b[200~abc\u001b[201~')
+  })
+
+  it('leaves text alone for shells and agents without bracketed paste', () => {
+    expect(composerText('shell', 'ls')).toBe('ls')
+    expect(composerText('devin', 'hello')).toBe('hello')
   })
 })

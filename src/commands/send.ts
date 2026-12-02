@@ -1,7 +1,7 @@
 import { parseArgs } from 'node:util'
 import { detectBackend } from '../backends/detect.js'
 import { defaultClock } from '../core/ask.js'
-import { ensureDeliverable, isAgentKind, resolveMode } from '../core/delivery.js'
+import { composerText, ensureDeliverable, isAgentKind, resolveMode } from '../core/delivery.js'
 import { buildEnvelope, detectSenderKind, envelopeId } from '../core/envelope.js'
 import { TermbusError } from '../core/errors.js'
 import { occupantForPane } from '../core/occupant.js'
@@ -124,6 +124,9 @@ export async function cmdSend(argv: string[]): Promise<void> {
     const sender = forwarded ?? { label: panes.find((p) => p.isSelf)?.label ?? 'external', kind: await detectSenderKind() }
     payload = `${buildEnvelope(sender, envelopeId())} ${payload}`
   }
+  // One bracketed paste, so a long message reaches the composer whole. Short
+  // --plain payloads (slash commands) are still typed as they are.
+  if (!values.raw && (!values.plain || payload.length > 200)) payload = composerText(occ.kind, payload)
   await backend.sendText(pane.id, payload, submit)
 
   if (outcome === 'queued') {

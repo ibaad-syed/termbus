@@ -116,7 +116,7 @@ describe('no machines.json: v0.5 behaviour', () => {
       panes.splice(0, 2, ...saved)
     }
     expect(calls).toEqual([])
-    expect(sent[0].text).toMatch(/^\[termbus-msg v=1 from=w1\.t2\.p1 kind=claude id=\w+\] hi$/)
+    expect(sent[0].text).toMatch(/^\u001b\[200~\[termbus-msg v=1 from=w1\.t2\.p1 kind=claude id=\w+\] hi\u001b\[201~$/)
     expect(out).toEqual(['sent to w1.t1.p1 (claude here)'])
   })
 })
@@ -255,7 +255,7 @@ describe('with machines', () => {
     } finally {
       panes[0] = { ...panes[0], isSelf: true }
     }
-    expect(sent[0].text).toMatch(/^\[termbus-msg v=1 from=mini:w2\.t1\.p1 kind=codex id=\w+\] hello$/)
+    expect(sent[0].text).toMatch(/^\u001b\[200~\[termbus-msg v=1 from=mini:w2\.t1\.p1 kind=codex id=\w+\] hello\u001b\[201~$/)
   })
 
   it('refuses a forged --sender', async () => {

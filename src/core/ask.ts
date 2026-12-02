@@ -1,6 +1,6 @@
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ensureDeliverable, type DeliveryMode } from './delivery.js'
+import { composerText, ensureDeliverable, type DeliveryMode } from './delivery.js'
 import { AskTimeoutError, AwaitingInputError } from './errors.js'
 import { agentScreenState } from './idle.js'
 import { extractShellOutput, wrapShellCommand } from './sentinel.js'
@@ -86,7 +86,7 @@ export async function askAgent(
       `${prompt} — IMPORTANT: when you are completely finished, write your full final answer ` +
       `to the file ${mailbox} (create parent directories if needed).`
   }
-  await deps.backend.sendText(pane.id, toSend, true)
+  await deps.backend.sendText(pane.id, composerText(kind, toSend), true)
 
   const start = deps.clock.now()
   let prev: string | null = null

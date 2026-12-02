@@ -16,6 +16,21 @@ export function nativeQueue(kind: AgentKind): boolean {
   return agentDef(kind)?.nativeQueue === true
 }
 
+const PASTE_START = '\u001b[200~'
+const PASTE_END = '\u001b[201~'
+
+/**
+ * Text for an agent's composer, wrapped as one bracketed paste when the agent
+ * supports it. iTerm writes a long string to the tty in pieces; Claude Code
+ * read the pieces as separate pastes and kept only the last ~500 characters.
+ * Inside paste markers the whole text arrives as one paste, busy or idle.
+ * Markers inside the text are removed so it cannot end the paste early.
+ */
+export function composerText(kind: Occupant['kind'], text: string): string {
+  if (!isAgentKind(kind) || agentDef(kind)?.bracketedPaste !== true) return text
+  return `${PASTE_START}${text.split(PASTE_START).join('').split(PASTE_END).join('')}${PASTE_END}`
+}
+
 export function isAgentKind(kind: Occupant['kind']): kind is AgentKind {
   return registryHas(kind)
 }

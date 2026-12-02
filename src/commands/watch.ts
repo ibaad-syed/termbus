@@ -3,7 +3,7 @@ import { promisify } from 'node:util'
 import { parseArgs } from 'node:util'
 import { detectBackend } from '../backends/detect.js'
 import { defaultClock } from '../core/ask.js'
-import { ensureDeliverable, isAgentKind, paneState } from '../core/delivery.js'
+import { composerText, ensureDeliverable, isAgentKind, paneState } from '../core/delivery.js'
 import { TermbusError } from '../core/errors.js'
 import { occupantForPane } from '../core/occupant.js'
 import { resolveTarget } from '../core/resolve.js'
@@ -45,7 +45,7 @@ async function push(backend: Backend, panes: Pane[], target: string, message: st
     'queue',
     { timeoutMs: 0, pollMs: 1000 },
   )
-  await backend.sendText(pane.id, message, true)
+  await backend.sendText(pane.id, composerText(occ.kind, message), true)
   return outcome === 'queued' ? `pushed to ${pane.label} (queued)` : `pushed to ${pane.label}`
 }
 

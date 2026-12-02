@@ -1,7 +1,7 @@
 import { parseArgs } from 'node:util'
 import { detectBackend } from '../backends/detect.js'
 import { defaultClock } from '../core/ask.js'
-import { ensureDeliverable, isAgentKind, paneState, resolveMode, type DeliveryMode } from '../core/delivery.js'
+import { composerText, ensureDeliverable, isAgentKind, paneState, resolveMode, type DeliveryMode } from '../core/delivery.js'
 import { buildEnvelope, detectSenderKind, envelopeId, type Sender } from '../core/envelope.js'
 import { seatLabel, splitGroupSeats, type Registry } from '../core/machines.js'
 import { ENDPOINT_PREFIX, endpointName, findEndpoint, isEndpointTarget, sendToEndpoint } from '../core/endpoints.js'
@@ -74,13 +74,14 @@ export async function deliverToMany(
       )
       // re-check right before typing: waiting for idle can take minutes, and
       // an agent that exited leaves a shell that would run the text
-      if (!isAgentKind((await occupantForPane(pane)).kind)) {
+      const current = await occupantForPane(pane)
+      if (!isAgentKind(current.kind)) {
         reports.push({ pane, result: 'skipped', reason: 'the agent exited' })
         continue
       }
       const body = `${prefix}${text.replace(/[\u0000-\u001f\u007f]+/g, ' ')}`
       const payload = opts.plain ? body : `${buildEnvelope(sender, envelopeId())} ${body}`
-      await backend.sendText(pane.id, payload, false)
+      await backend.sendText(pane.id, composerText(current.kind, payload), false)
       // Enter separately, and only if it's still an agent with no dialog up
       await defaultClock.sleep(200)
       const now = await occupantForPane(pane)

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs, promisify } from 'node:util'
 import { detectBackend } from '../backends/detect.js'
 import { defaultClock } from '../core/ask.js'
-import { ensureDeliverable, isAgentKind, paneState } from '../core/delivery.js'
+import { composerText, ensureDeliverable, isAgentKind, paneState } from '../core/delivery.js'
 import { cursorOnAffirmative, readOptions, stepsToAffirmative } from '../core/approve.js'
 import { Cadence, paneDigest } from '../core/cadence.js'
 import { gitConfigRisk, parseExecRequest, runExec } from '../core/exec.js'
@@ -476,7 +476,7 @@ async function executeAction(
     }
     const stillReady = remoteSendRefusal(before.kind, beforeScreen)
     if (stillReady) return { status: 'failed', outcome: stillReady }
-    await backend.sendText(pane.id, enveloped, false)
+    await backend.sendText(pane.id, composerText(before.kind, enveloped), false)
     // Enter goes separately (TUIs treat text+CR as a paste) — and only if no
     // dialog popped up meanwhile, where Enter would answer it.
     await defaultClock.sleep(200)
