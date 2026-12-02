@@ -49,7 +49,8 @@ function world(o: { sameRoot?: boolean; npmBeside?: boolean; npmFails?: boolean 
   return { run, log, nodeA, plistPath, plist, home }
 }
 
-describe('updating the termbus the service runs', () => {
+// plutil (reads the launchd plist) exists only on macOS
+describe.skipIf(process.platform !== 'darwin')('updating the termbus the service runs (macOS only: needs plutil)', () => {
   it('another Node’s install: updated with THAT node’s npm, plist untouched', () => {
     const w = world()
     const r = w.run()
