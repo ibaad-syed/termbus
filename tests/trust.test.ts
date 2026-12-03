@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -63,10 +64,11 @@ describe('Claude Code folder trust (~/.claude.json)', () => {
 describe('Codex folder trust (~/.codex/config.toml)', () => {
   const base = `model = "gpt-6"\n\n[projects."/Users/a"]\ntrust_level = "trusted"\n\n[projects."/Users/a/z"]\ntrust_level = "untrusted"\n# keep me\n\n[mcp_servers.x]\ncommand = "y"\n`
 
-  it('reads trust for the folder or a parent', () => {
+  it('reads trust for the exact folder only: Codex ignores a trusted parent', () => {
     const f = join(dir(), 'config.toml')
     writeFileSync(f, base)
-    expect(codexTrustedBy('/Users/a/repo', f)).toBe('/Users/a')
+    expect(codexTrustedBy('/Users/a', f)).toBe('/Users/a')
+    expect(codexTrustedBy('/Users/a/repo', f)).toBeNull()
     expect(codexTrustedBy('/opt/q', f)).toBeNull()
   })
 
@@ -139,5 +141,21 @@ describe('carried with a moved session', () => {
     setRunnerForTests(async (_f, args) => (cmds.push(args[args.length - 1]), { code: 0, stdout: '{}', stderr: '' }))
     await carryTrust(reg, 'laptop', [{ kind: 'codex', cwd: '/Users/aaronclaw/code/x', dstCwd: '/Users/i/code/x' }], false, () => {})
     expect(cmds[0]).toMatch(/trust --codex \/Users\/i\/code\/x --json$/)
+  })
+})
+
+describe('Codex trust keys on the repository root', () => {
+  it('trusting a linked worktree marks the main repo root, which Codex asks about', () => {
+    const repo = dir()
+    const git = (...a: string[]) => execFileSync('git', ['-C', repo, ...a], { stdio: 'ignore' })
+    git('init', '-q')
+    git('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'x')
+    const wt = join(repo, '.worktrees', 'b')
+    git('worktree', 'add', '-q', '-b', 'b', wt)
+    const file = join(dir(), 'config.toml')
+    expect(setCodexTrust(wt, file)).toBe('set')
+    const real = execFileSync('git', ['-C', repo, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim()
+    expect(readFileSync(file, 'utf8')).toContain(`[projects."${real}"]`)
+    expect(codexTrustedBy(wt, file)).toBe(real)
   })
 })

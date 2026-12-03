@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.6 — 2026-12-03
+
+- **`termbus spawn`: start a new agent session with a task, on this Mac or another.** `termbus spawn <machine|here> --cwd <dir> --prompt "<task>"` (or `--prompt-file`, `-` = stdin) opens Claude Code (or `--kind codex`) in `<dir>` there with the task as its first message, and prints its label, tty and session id (`--json` for programs). Placement like `move` (`--window`, `--tab [<window>]`, `--split <pane>`), `--title`. Refuses a folder that does not exist or is outside the home folder, and a repo's main checkout unless `--in-checkout`; `--worktree <branch> [--base <ref>]` runs it in `<repo>/.worktrees/<branch>`. No agent flags by default (`--flags "…"` to add some, e.g. `--dangerously-skip-permissions`; print/resume/session-id flags refused). `--trust` marks the folder trusted there. `--notify <target>` sends a pane or `bot:<name>` a message with the last screen lines when the worker finishes its turn, exits or stops at a prompt. A path under the caller's home maps to the other Mac's home.
+- **Codex folder trust is set where Codex looks.** Codex asks about (and remembers) the repository root, not a folder inside it, and a trusted parent folder does not count for it. Marking trust for Codex (`move`, `restore --on`, `spawn --trust`) now marks the repo root, and termbus reads Codex's trust the same way, so a moved or spawned Codex session in a worktree no longer stops at "Trust this folder?".
+- **A dialog at the top of a blank screen is seen.** Codex's trust question is drawn at the top with blank lines below; the busy/prompt check read only the last lines and called it idle. It now skips trailing blank lines, so `list` shows `input!` and `send` refuses to type into it.
+
 ## 0.6.5 — 2026-12-02
 
 - **Long messages to Claude and Codex arrive whole.** A message of about 1,000 characters or more lost its start: iTerm wrote it to the pane in pieces, and Claude Code kept only the last piece (seen with `send`, `--queue`, idle or busy). termbus now sends text to Claude and Codex as one bracketed paste, so the whole message arrives. Applies to `send`, `ask`, `broadcast`, `watch --push` and HQ messages. Short `--plain` payloads (slash commands) are still typed as they are. A custom agent in `~/.termbus/agents.json` can opt in with `"bracketedPaste": true`.

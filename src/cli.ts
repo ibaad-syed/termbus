@@ -18,6 +18,7 @@ Usage:
   termbus restore --on <machine>           reopen a snapshot's agents on another Mac
   termbus machine add <name> <ssh-target>  connect another Mac (or another user on this one); also list/remove/name
   termbus move <pane> <machine>            continue a claude/codex conversation on another Mac (branch, transcript, memory)
+  termbus spawn <machine|here> --cwd <dir> --prompt "…"   start a NEW claude/codex session with a task (--worktree, --notify; see spawn --help)
   termbus endpoint add <name> --exec "<cmd>" [--on <machine>]   message a program (a bot) as bot:<name>; also list/remove
   termbus memory share [path|--global]     share a project's Claude memory with your other Macs (status/sync/unshare)
   termbus snapshot [--uninstall]           agents are remembered automatically; this saves now (or turns it off)
@@ -84,6 +85,10 @@ async function main(): Promise<void> {
       return (await import('./commands/move.js')).cmdMove(rest)
     case 'trust':
       return (await import('./commands/trust.js')).cmdTrust(rest)
+    case 'spawn':
+      return (await import('./commands/spawn.js')).cmdSpawn(rest)
+    case 'spawn-watch':
+      return (await import('./commands/spawn.js')).cmdSpawnWatch(rest)
     case 'open-agent':
       return (await import('./commands/move.js')).cmdOpenAgent(rest)
     case 'memory':

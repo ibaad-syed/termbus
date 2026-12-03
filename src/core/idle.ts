@@ -14,8 +14,16 @@ const screenOf = (kind: AgentKind): ScreenDef => agentDef(kind)?.screen ?? NO_MA
 // as permanently busy, so only the footer is inspected.
 const FOOTER_LINES = 15
 
+/** The last lines with content: a dialog drawn at the top of an otherwise blank screen (Codex's trust question) still counts. */
+function footer(screen: string): string {
+  const lines = screen.split('\n')
+  let end = lines.length
+  while (end > 0 && !lines[end - 1].trim()) end--
+  return lines.slice(Math.max(0, end - FOOTER_LINES), end).join('\n')
+}
+
 export function looksBusy(kind: AgentKind, screen: string): boolean {
-  const tail = screen.split('\n').slice(-FOOTER_LINES).join('\n')
+  const tail = footer(screen)
   return screenOf(kind).busy.some((re) => re.test(tail))
 }
 
@@ -108,7 +116,7 @@ export function remoteSendRefusal(kind: AgentKind, screen: string): string | nul
 export function agentScreenState(kind: AgentKind, screen: string): AgentScreenState {
   if (looksLikeQuestionDialog(kind, screen)) return 'awaiting-input'
   if (looksBusy(kind, screen)) return 'busy'
-  const tail = screen.split('\n').slice(-FOOTER_LINES).join('\n')
+  const tail = footer(screen)
   if (screenOf(kind).prompt.some((re) => re.test(tail))) return 'awaiting-input'
   return looksIdle(kind, screen) ? 'idle' : 'busy'
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { looksBusy } from '../src/core/idle.js'
+import { agentScreenState, looksBusy } from '../src/core/idle.js'
 
 const CLAUDE_BUSY = `● Searching the codebase…
 
@@ -64,5 +64,18 @@ describe('looksBusy', () => {
   })
   it('detects busy claude from a cycled spinner glyph', () => {
     expect(looksBusy('claude', '✽ Forging… (4s)')).toBe(true)
+  })
+})
+
+describe('a dialog at the top of a blank screen', () => {
+  it("reads Codex's trust question as awaiting input, not idle", () => {
+    const screen = [
+      '  Trust this folder? Codex can read, edit, and run files here.',
+      '› 1. Trust and continue',
+      '  2. Back to Agent Command Center',
+      '  enter continue · esc back',
+      ...Array(40).fill(''),
+    ].join('\n')
+    expect(agentScreenState('codex', screen)).toBe('awaiting-input')
   })
 })

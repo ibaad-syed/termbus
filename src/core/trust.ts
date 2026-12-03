@@ -1,6 +1,7 @@
+import { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 
 /**
  * Folder trust, carried with a moved session. Claude Code asks "Is this a
@@ -109,7 +110,12 @@ function tableRange(lines: string[], path: string): { at: number; end: number } 
   return { at, end }
 }
 
-/** Codex's trust for `dir`: the folder itself or a parent marked trusted. Returns that folder, or null. */
+/**
+ * Codex's trust for `dir`: the exact folder Codex asks about (the repository
+ * root, see codexTrustKey) marked trusted. Unlike Claude Code, a trusted
+ * parent does not count — seen live: with the home folder trusted, Codex still
+ * asked about a repo inside it. Returns that folder, or null.
+ */
 export function codexTrustedBy(dir: string, file = codexConfigFile()): string | null {
   let text: string
   try {
@@ -118,7 +124,7 @@ export function codexTrustedBy(dir: string, file = codexConfigFile()): string | 
     return null
   }
   const lines = text.split('\n')
-  for (const d of selfAndParents(dir)) {
+  for (const d of [codexTrustKey(dir)]) {
     if (!tomlSafe(d)) continue
     const r = tableRange(lines, d)
     if (r && lines.slice(r.at + 1, r.end).some((l) => /^\s*trust_level\s*=\s*"trusted"\s*(#.*)?$/.test(l))) return d
@@ -131,7 +137,9 @@ export function codexTrustedBy(dir: string, file = codexConfigFile()): string | 
  * trust_level in its existing table, or append a new table at the end.
  * Nothing else in the file is touched. Atomic like the JSON edit.
  */
-export function setCodexTrust(dir: string, file = codexConfigFile()): 'set' | 'already' | 'skipped' {
+export function setCodexTrust(folder: string, file = codexConfigFile()): 'set' | 'already' | 'skipped' {
+  // Codex asks about (and remembers) the repository root, not a folder inside it
+  const dir = codexTrustKey(folder)
   if (!tomlSafe(dir)) return 'skipped'
   if (codexTrustedBy(dir, file)) return 'already'
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -171,4 +179,22 @@ export function sourceTrust(kind: string, cwd: string): string | null {
   if (kind === 'claude') return claudeTrustedBy(cwd)
   if (kind === 'codex') return codexTrustedBy(cwd)
   return null
+}
+
+/**
+ * The folder Codex keys trust on: for a folder in a git repo, the main
+ * repository root (a linked worktree's too: "Trusting will apply to the
+ * repository root"), else the folder itself.
+ */
+export function codexTrustKey(dir: string): string {
+  try {
+    const common = execFileSync('git', ['-C', dir, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    }).trim()
+    return basename(common) === '.git' ? dirname(common) : dir
+  } catch {
+    return dir
+  }
 }
