@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 — 2026-12-03
 
 - **Windows PCs are seats.** `termbus machine add <name> <user>@<pc>` from a Mac sets up a Windows PC: termbus there, the termbus host, and the link both ways. The host (`termbus host install`; Task Scheduler at sign-in, in the signed-in person's session) owns the PC's panes — ConPTY panes running PowerShell or an agent, each read through a headless xterm screen — and serves every termbus command over a per-user named pipe. `list`, `check`, `send`, `ask` (PowerShell sentinels with the exit code), `spawn` and `--notify` work there and from a Mac (`windows:w1.t1.p1`). Remote calls pass cmd.exe untouched as one base64url word (`--argv64`). `termbus host show <target>` shows a pane, live, in a Windows Terminal window on the PC's screen. See the README's "Windows PCs".
 - **`spawn --kind shell`** opens a plain shell pane in `--cwd` (PowerShell on Windows); `--prompt`, if given, is a command it runs.
