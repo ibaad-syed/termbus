@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Windows PCs are seats.** `termbus machine add <name> <user>@<pc>` from a Mac sets up a Windows PC: termbus there, the termbus host, and the link both ways. The host (`termbus host install`; Task Scheduler at sign-in, in the signed-in person's session) owns the PC's panes — ConPTY panes running PowerShell or an agent, each read through a headless xterm screen — and serves every termbus command over a per-user named pipe. `list`, `check`, `send`, `ask` (PowerShell sentinels with the exit code), `spawn` and `--notify` work there and from a Mac (`windows:w1.t1.p1`). Remote calls pass cmd.exe untouched as one base64url word (`--argv64`). `termbus host show <target>` shows a pane, live, in a Windows Terminal window on the PC's screen. See the README's "Windows PCs".
+- **`spawn --kind shell`** opens a plain shell pane in `--cwd` (PowerShell on Windows); `--prompt`, if given, is a command it runs.
+- **`~/.termbus/config.json`**: `spawnRoots` (folders outside home that `spawn --cwd` may use), `agentCommands` (what starts each agent kind), `claudeConfigDir` (Claude run with another `CLAUDE_CONFIG_DIR`: trust and the skill go there).
+- **Claude's settings file with a byte-order mark** (written by some Windows editors) no longer breaks `--trust`.
+
 ## 0.6.6 — 2026-12-03
 
 - **`termbus spawn`: start a new agent session with a task, on this Mac or another.** `termbus spawn <machine|here> --cwd <dir> --prompt "<task>"` (or `--prompt-file`, `-` = stdin) opens Claude Code (or `--kind codex`) in `<dir>` there with the task as its first message, and prints its label, tty and session id (`--json` for programs). Placement like `move` (`--window`, `--tab [<window>]`, `--split <pane>`), `--title`. Refuses a folder that does not exist or is outside the home folder, and a repo's main checkout unless `--in-checkout`; `--worktree <branch> [--base <ref>]` runs it in `<repo>/.worktrees/<branch>`. No agent flags by default (`--flags "…"` to add some, e.g. `--dangerously-skip-permissions`; print/resume/session-id flags refused). `--trust` marks the folder trusted there. `--notify <target>` sends a pane or `bot:<name>` a message with the last screen lines when the worker finishes its turn, exits or stops at a prompt. A path under the caller's home maps to the other Mac's home.

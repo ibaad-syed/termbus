@@ -12,6 +12,12 @@ export interface BridgeConfig {
   allowAutoExec?: boolean
   /** where `move` / `restore` open sessions when no --window/--tab/--split is given */
   openIn?: 'tab' | 'window'
+  /** folders outside home that `spawn --cwd` may use (e.g. a data drive on Windows) */
+  spawnRoots?: string[]
+  /** the command that starts each agent kind (default: its name on PATH), e.g. a wrapper script on Windows */
+  agentCommands?: Partial<Record<'claude' | 'codex', string>>
+  /** the CLAUDE_CONFIG_DIR the agents run with, when not the default (trust and the skill go there) */
+  claudeConfigDir?: string
 }
 
 export function configFile(env: Record<string, string | undefined> = process.env): string {

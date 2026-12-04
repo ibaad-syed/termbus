@@ -29,6 +29,12 @@ export interface ServerDeps {
   version: string
   /** exit so launchd starts the new code (KeepAlive) */
   restart: () => void
+  /** Windows host: show a pane in a Windows Terminal window on this PC's screen */
+  showPane?: (paneId: string) => Promise<void>
+  /** Windows host: start `termbus <argv>` detached from the caller (it outlives an SSH session) */
+  runDetached?: (argv: string[]) => Promise<number>
+  /** Windows host: run ssh/scp in the person's session for a command that came in over SSH (see src/host/server.ts) */
+  sshExec?: (file: string, args: string[], input: string | undefined, timeoutMs: number) => Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }>
 }
 
 export function defaultServerDeps(version: string, automation: (waitMs: number) => Promise<AutomationResult>): ServerDeps {
@@ -112,6 +118,33 @@ export async function handleRequest(deps: ServerDeps, req: ServiceRequest): Prom
         deps.restart()
         result = { restarting: true }
         break
+      case 'paneProcesses':
+        result = (await b().paneProcesses?.(str(a.tty, 'tty'))) ?? null
+        break
+      case 'closePane':
+        if (!b().closePane) throw new TermbusError('this terminal cannot close panes')
+        await b().closePane!(str(a.paneId, 'paneId'))
+        result = null
+        break
+      case 'showPane':
+        if (!deps.showPane) throw new TermbusError('showing a pane in a window is a Windows host feature')
+        await deps.showPane(str(a.paneId, 'paneId'))
+        result = null
+        break
+      case 'runDetached': {
+        if (!deps.runDetached) throw new TermbusError('runDetached is a Windows host feature')
+        const argv = Array.isArray(a.argv) && a.argv.every((x) => typeof x === 'string') ? (a.argv as string[]) : null
+        if (!argv) throw new TermbusError('service request: argv must be a list of text')
+        result = { pid: await deps.runDetached(argv) }
+        break
+      }
+      case 'sshExec': {
+        if (!deps.sshExec) throw new TermbusError('sshExec is a Windows host feature')
+        const args = Array.isArray(a.args) && a.args.every((x) => typeof x === 'string') ? (a.args as string[]) : null
+        if (!args) throw new TermbusError('service request: args must be a list of text')
+        result = await deps.sshExec(str(a.file, 'file'), args, typeof a.input === 'string' ? a.input : undefined, Math.min(Number(a.timeoutMs) || 15_000, 15 * 60_000))
+        break
+      }
       default:
         throw new TermbusError(`termbus service: unknown request "${String(req.op)}" — update termbus on both Macs`)
     }

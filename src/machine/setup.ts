@@ -116,7 +116,7 @@ export async function tailscaleStatus(run: Runner): Promise<{ installed: boolean
 }
 
 export { factsScript, parseFacts, type RemoteFacts } from '../core/remote.js'
-import { factsScript, parseFacts } from '../core/remote.js'
+import { factsScript, looksLikeWindowsShell, parseFacts, windowsFactsScript } from '../core/remote.js'
 
 function sshArgs(deps: SetupDeps, target: string, command: string): string[] {
   // setup is the one place a never-seen host key is accepted (a changed one never is)
@@ -236,6 +236,10 @@ export async function addMachine(deps: SetupDeps, name: string, target: string, 
 
   // 4. key login; the human installs the key when needed
   let probe = await ssh(deps, target, 'true', 15_000)
+  // a Windows PC: key login worked, and cmd.exe does not know `true`
+  if (probe.code !== 0 && looksLikeWindowsShell(probe.stderr)) {
+    return addWindowsSeat(deps, { name, target, selfName, selfSeat, sshHere, back: opts.back ?? `${deps.user}@${tailnetName ?? `${normalizeHost(deps.host)}.local`}`, fromLocal: opts.fromLocal === true, probeStderr: probe.stderr })
+  }
   if (probe.code !== 0) {
     const why = explainSshFailure(target, probe.stderr)
     if (why.kind !== 'auth') throw new TermbusError(why.message)
@@ -308,17 +312,7 @@ export async function addMachine(deps: SetupDeps, name: string, target: string, 
       `test -f ~/.ssh/id_ed25519.pub || ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519 -C ${shellQuote(`termbus ${remoteSeat}`)}; cat ~/.ssh/id_ed25519.pub`,
     )
   ).stdout.trim()
-  if (/^ssh-ed25519 \S+/.test(theirKey)) {
-    const authFile = join(deps.home, '.ssh', 'authorized_keys')
-    const known = existsSync(authFile) && readFileSync(authFile, 'utf8').includes(theirKey.split(/\s+/)[1])
-    if (known) deps.out(`${name}'s key is already authorized here`)
-    else if (await deps.confirm(`Let ${remoteSeat} log in to this Mac as ${deps.user} with its key (so agents there can reach this Mac)?`)) {
-      mkdirSync(join(deps.home, '.ssh'), { recursive: true, mode: 0o700 })
-      appendFileSync(authFile, `${theirKey.split(/\s+/).slice(0, 2).join(' ')} termbus ${remoteSeat}\n`)
-      chmodSync(authFile, 0o600)
-      deps.out(`authorized ${name}'s key in ~/.ssh/authorized_keys (comment: termbus ${remoteSeat})`)
-    } else deps.out(`  not authorized: ${name} will not reach this Mac until you add its key (${theirKey.slice(0, 40)}…)`)
-  }
+  await authorizeTheirKey(deps, name, remoteSeat, theirKey)
   const link = await runTermbus(ctx, name, [
     'machine', 'link',
     '--self-name', name,
@@ -411,6 +405,20 @@ export async function addMachine(deps: SetupDeps, name: string, target: string, 
   return loadRegistry(deps.registryFile) ?? emptyRegistry()
 }
 
+/** Their key in this Mac's authorized_keys (asked first), so agents there can reach this Mac. */
+async function authorizeTheirKey(deps: SetupDeps, name: string, remoteSeat: string, theirKey: string): Promise<void> {
+  if (!/^ssh-ed25519 \S+/.test(theirKey)) return
+  const authFile = join(deps.home, '.ssh', 'authorized_keys')
+  const known = existsSync(authFile) && readFileSync(authFile, 'utf8').includes(theirKey.split(/\s+/)[1])
+  if (known) deps.out(`${name}'s key is already authorized here`)
+  else if (await deps.confirm(`Let ${remoteSeat} log in to this Mac as ${deps.user} with its key (so agents there can reach this Mac)?`)) {
+    mkdirSync(join(deps.home, '.ssh'), { recursive: true, mode: 0o700 })
+    appendFileSync(authFile, `${theirKey.split(/\s+/).slice(0, 2).join(' ')} termbus ${remoteSeat}\n`)
+    chmodSync(authFile, 0o600)
+    deps.out(`authorized ${name}'s key in ~/.ssh/authorized_keys (comment: termbus ${remoteSeat})`)
+  } else deps.out(`  not authorized: ${name} will not reach this Mac until you add its key (${theirKey.slice(0, 40)}…)`)
+}
+
 /** npm install -g on the other seat: this version from npm, or this exact copy (`--from-local`). */
 async function installRemote(deps: SetupDeps, target: string, fromLocal: boolean): Promise<void> {
   let spec = `termbus@${deps.version}`
@@ -443,4 +451,116 @@ async function installRemote(deps: SetupDeps, target: string, fromLocal: boolean
   // from this SSH session: signal them and let launchd start them itself, so
   // macOS keeps seeing the service it allowed to control iTerm2
   await ssh(deps, target, RESTART_SERVICES_BY_SIGNAL, 30_000)
+}
+
+/** PowerShell for one ssh call to a Windows seat (sshd's shell there is cmd.exe). */
+function windowsPs(script: string): string {
+  return `powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(`$ProgressPreference = 'SilentlyContinue'\n${script}`, 'utf16le').toString('base64')}`
+}
+
+/**
+ * `machine add` for a Windows PC: termbus there (npm), the termbus host that
+ * owns its panes (Task Scheduler, in the signed-in person's session), and the
+ * way back. Same order and words as for a Mac; no iTerm2 or Automation.
+ */
+async function addWindowsSeat(
+  deps: SetupDeps,
+  a: { name: string; target: string; selfName: string; selfSeat: string; sshHere: boolean; back: string; fromLocal: boolean; probeStderr: string },
+): Promise<Registry> {
+  const { name, target, selfName, selfSeat } = a
+  deps.out(`key login to ${target}: ok (a Windows PC)`)
+  const fp = await hostKeyFingerprint(deps.run, a.probeStderr)
+  if (fp) deps.out(`first contact: accepted ${target}'s host key ${fp}`)
+
+  let facts = parseFacts((await ssh(deps, target, windowsFactsScript(), 60_000)).stdout)
+  if (!facts.home) throw new TermbusError(`could not read the home folder on ${target} (PowerShell did not answer)`)
+  if (!facts.cli || !facts.version || compareVersions(facts.version, deps.version) < 0) {
+    const what = !facts.version ? `termbus is not installed on ${target}` : `termbus ${facts.version} there is older than ${deps.version}`
+    if (!facts.node) throw new TermbusError(`${what}, and Node.js is not installed there — install Node ≥ 20 on that PC (nodejs.org, or \`winget install OpenJS.NodeJS.LTS\`), then run this again`)
+    if (await deps.confirm(`${what}. Install termbus ${deps.version} there${a.fromLocal ? ' (this copy)' : ''}?`)) {
+      await installRemoteWindows(deps, target, a.fromLocal)
+      facts = parseFacts((await ssh(deps, target, windowsFactsScript(), 60_000)).stdout)
+      if (!facts.cli) throw new TermbusError(`termbus is still not in npm's global folder on ${target} after installing — check \`npm root -g\` there`)
+      deps.out(`termbus ${facts.version} on ${name}`)
+    } else if (!facts.cli) {
+      throw new TermbusError(`termbus is needed on ${target}: \`npm install -g termbus\` there, then run this again`)
+    } else deps.out(`  kept termbus ${facts.version} on ${name} — seat commands need ${deps.version}; some may fail`)
+  }
+  const remoteSeat = deriveSeatId(facts.user, facts.host)
+  const entry: MachineEntry = { ssh: target, home: facts.home, seat: remoteSeat, bin: [facts.node, facts.cli], version: facts.version, os: 'windows', addedAt: Date.now() }
+  const reg = updateRegistry((r) => ({ v: 1, self: { name: selfName, seat: selfSeat }, machines: { ...r.machines, [name]: entry } }), deps.registryFile)
+  deps.out(`registered ${name} = ${facts.user}@${normalizeHost(facts.host)} (${target}, Windows)`)
+  const ctx = { reg, run: deps.run, controlDir: controlDir(deps.home) }
+  const skill = await runTermbus(ctx, name, ['install-skill'], { timeoutMs: 30_000 })
+  deps.out(skill.code === 0 ? `skill installed on ${name}` : `  could not install the skill on ${name}: ${skill.stderr.trim()}`)
+
+  // the host owns the PC's panes; it runs in the signed-in person's session
+  const status = async () => {
+    const r = await runTermbus(ctx, name, ['host', 'status', '--json'], { timeoutMs: 20_000 }).catch(() => null)
+    try {
+      return r ? (JSON.parse(r.stdout) as { running: boolean; version: string | null }) : null
+    } catch {
+      return null
+    }
+  }
+  const st = await status()
+  if (st?.running && st.version === facts.version) deps.out(`termbus host on ${name}: running`)
+  else if (await deps.confirm(`${st?.running ? `The termbus host on ${name} runs ${st.version}; restart it on ${facts.version} (its panes close)` : `Start the termbus host on ${name} (it owns the panes; starts at every sign-in)`}?`)) {
+    const r = await runTermbus(ctx, name, ['host', 'install'], { timeoutMs: 5 * 60_000 })
+    deps.out(r.code === 0 ? r.stdout.trim().split('\n').slice(-1)[0] ?? `termbus host on ${name}: running` : `  the host did not start on ${name}: ${r.stderr.trim().split('\n').slice(-1)[0] ?? ''}`)
+  } else deps.out(`  no host on ${name}: start it there with \`termbus host install\``)
+
+  // the way back: their key on this Mac, and they register this seat
+  const keyFile = '$env:USERPROFILE\\.ssh\\id_ed25519'
+  const theirKey = (
+    await ssh(
+      deps,
+      target,
+      windowsPs(
+        `if (!(Test-Path "${keyFile}.pub")) { New-Item -ItemType Directory -Force "$env:USERPROFILE\\.ssh" | Out-Null; ssh-keygen -q -t ed25519 -N '""' -f "${keyFile}" -C 'termbus ${remoteSeat}' | Out-Null }\nGet-Content "${keyFile}.pub"`,
+      ),
+    )
+  ).stdout.trim()
+  await authorizeTheirKey(deps, name, remoteSeat, theirKey)
+  const link = await runTermbus(ctx, name, ['machine', 'link', '--self-name', name, '--peer-name', selfName, '--peer-ssh', a.back, '--peer-seat', selfSeat, '--peer-home', deps.home, '--peer-bin', deps.bin.join(',')])
+  if (link.code !== 0) deps.out(`  ${name} could not register this Mac: ${link.stderr.trim().split('\n')[0]}`)
+  else deps.out(`${name} knows this Mac as ${selfName} (${a.back})`)
+
+  deps.out(`check ${selfName} → ${name}: ok`)
+  const ping = await runTermbus(ctx, name, ['machine', 'ping', selfName, '--json', '--accept-new'], { timeoutMs: 60_000 }).catch((e: unknown) => ({
+    code: 1,
+    stdout: '',
+    stderr: e instanceof Error ? e.message : String(e),
+  }))
+  let j: { ok: boolean; error?: string; hostKey?: string } | null = null
+  try {
+    j = JSON.parse(ping.stdout) as { ok: boolean; error?: string; hostKey?: string }
+  } catch {
+    // no JSON: reported below
+  }
+  if (j?.hostKey) deps.out(`${name} accepted this Mac's host key on first contact: ${j.hostKey}`)
+  deps.out(`check ${name} → ${selfName}: ${j?.ok ? 'ok' : `FAILED — ${j?.error ?? (ping.stderr.trim().split('\n')[0] || `exit ${ping.code}`)}`}`)
+  if (!j?.ok && !a.sshHere) deps.out('  (turn on Remote Login on this Mac, then run `termbus machine add` again to finish the way back)')
+  return loadRegistry(deps.registryFile) ?? emptyRegistry()
+}
+
+/** npm install -g on a Windows seat: this version from npm, or this exact copy (`--from-local`). */
+async function installRemoteWindows(deps: SetupDeps, target: string, fromLocal: boolean): Promise<void> {
+  let spec = `termbus@${deps.version}`
+  if (fromLocal) {
+    const dir = mkdtempSync(join(tmpdir(), 'termbus-pack-'))
+    try {
+      const p = await deps.run('npm', ['pack', '--pack-destination', dir], { cwd: deps.packageRoot, timeoutMs: 120_000 })
+      const tgz = readdirSync(dir).find((f) => f.endsWith('.tgz'))
+      if (p.code !== 0 || !tgz) throw new TermbusError(`npm pack failed: ${p.stderr.trim().split('\n').slice(-1)[0] ?? ''}`)
+      const up = await deps.run('scp', ['-q', ...sshOptions(controlDir(deps.home)), join(dir, tgz), `${target}:.termbus-${tgz}`], { timeoutMs: 120_000 })
+      if (up.code !== 0) throw new TermbusError(`copying ${tgz} failed: ${up.stderr.trim()}`)
+      spec = `$env:USERPROFILE\\.termbus-${tgz}`
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+  deps.out(`installing ${fromLocal ? 'this termbus' : spec} on ${target}…`)
+  const r = await ssh(deps, target, windowsPs(`npm.cmd install -g "${spec}" 2>&1 | Out-String | Write-Output\nexit $LASTEXITCODE`), 10 * 60_000)
+  if (r.code !== 0) throw new TermbusError(`npm install on ${target} failed: ${(r.stdout || r.stderr).trim().split('\n').slice(-1)[0] ?? ''}`)
 }

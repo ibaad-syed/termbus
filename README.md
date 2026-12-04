@@ -101,6 +101,28 @@ termbus memory share                               # this project's Claude memor
 - **Spawn a worker on any Mac.** `termbus spawn <machine|here> --cwd <dir> --prompt "<task>"` (or `--prompt-file <path>`, `-` for stdin; a long task is fine) opens a NEW Claude Code session (`--kind codex` for Codex) in `<dir>` on that Mac, with the task as its first message (carrying the sender, `from=mini:…`), and prints its address: `--json` gives `{machine, label, paneId, tty, kind, sessionId, cwd, trusted, worktree, placement, notify}`, so the caller can `check`, `send` or `ask` it and find its transcript (Claude's session id is chosen up front; Codex's is read once it starts). A path under your home is mapped to the same place under that Mac's home (`~/code/app`). Placement as for `move`: `--window` (default), `--tab [<window>]`, `--split <pane> [--horizontal]`; `--title` names the tab. Safety: the folder must exist and be inside the home folder there; a repo's **main checkout is refused** (a worker there would change the working copy others use) — `--worktree <branch>` runs it in `<repo>/.worktrees/<branch>` (reusing that worktree, or `git worktree add`, a new branch starting at `--base <ref>` or the checkout's HEAD), and `--in-checkout` allows the checkout when you mean it. No agent flags are added: the worker asks before running tools unless you pass `--flags "--dangerously-skip-permissions"` yourself (`--flags "--model opus"` etc.; print, resume and session-id flags are refused). An untrusted folder stops at "Is this a project you trust?" — `--trust` marks it trusted there first. `--notify <target>` (a pane or `bot:<name>`; unprefixed = the caller's Mac) gets a termbus message when the worker finishes its turn, exits, its pane closes, or it stops at a permission prompt, with the last screen lines; a small detached watcher on that Mac does this (24 h at most).
 - **Nothing changes without it.** Without `~/.termbus/machines.json` termbus behaves exactly as a one-Mac install. The HQ bridge now sends a `seat` field with each sync, so HQ can tell two Macs (or two users) on one secret apart.
 
+## Windows PCs
+
+A Windows PC can be a seat with the same verbs: `list`, `check`, `send`, `ask`, `spawn`, and `termbus send windows:<label> …` from a Mac. Windows Terminal has no way for another program to read a pane or type into one, so on Windows termbus runs its own panes.
+
+```sh
+# on the Mac (the PC needs Node ≥ 20 and OpenSSH Server, and this Mac's key authorized there)
+termbus machine add windows me@my-pc            # installs termbus and the host there, links both ways
+termbus spawn windows --kind shell --cwd 'D:\work'           # a PowerShell pane
+termbus send windows:w1.t1.p1 'Get-ChildItem'
+termbus ask windows:w1.t1.p1 'git status'                     # shell output and exit code, as on a Mac
+termbus spawn windows --cwd 'D:\work\app' --trust --prompt "fix the build" --notify bot:aaron
+termbus ask windows:w2.t1.p1 "what changed?"
+termbus host show windows:w2.t1.p1              # watch (and type into) a pane in a Windows Terminal window
+```
+
+- **The termbus host owns the panes.** Each pane is a ConPTY (node-pty) running PowerShell or an agent, mirrored into a headless xterm screen that `check` reads; `send` types into it. Panes are windows → tabs → panes, labelled by position like iTerm2's (`w1.t2.p1`). `termbus host install` (run by `machine add`) installs its packages (node-pty, @xterm/headless, @xterm/addon-serialize) into `~/.termbus/host` (`TERMBUS_HOST_DIR` moves it) — a Mac never downloads them — and starts it with Task Scheduler at sign-in, **in the signed-in person's own session**, so what a pane starts (an Electron app, a browser) gets a screen. Commands, local or over SSH, reach it over a named pipe private to that user (`\\.\pipe\termbus-<user>`). It only runs while someone is signed in (a locked screen is fine). `host status`, `host restart` and `host uninstall`; restarting closes its panes.
+- **Watching a pane.** `termbus host show <target>` opens a Windows Terminal window on the PC's screen with the pane in it, live; keys go to the pane. Closing the window leaves the pane running. The pane takes the window's size while it is shown.
+- **Remote commands.** sshd on Windows runs commands through cmd.exe, which reads `&`, `|`, `%` and quotes its own way, so a Mac calls termbus there with every argument packed into one base64url word (`--argv64`). Messages arrive exactly as typed.
+- **Agents.** A spawned agent runs in a PowerShell pane (which stays when the agent exits), and the task is typed into its composer once it is up, never passed through a command line. Set what starts each agent and where Claude keeps its settings in `~/.termbus/config.json`: `{"agentCommands": {"claude": "D:\\bin\\my-claude.cmd"}, "claudeConfigDir": "D:\\claude-config", "spawnRoots": ["D:\\work"]}` — `spawnRoots` lists folders outside the home folder that `spawn --cwd` may use (any OS). `--trust` writes Claude's trust where that Claude reads it.
+- **What a pane runs** comes from the Windows process table: the pane's program and whatever a shell in it started (a program's own children, like an agent's tool calls, do not count), so `list` shows `claude`, `shell` or `command` as on a Mac.
+- **Not on Windows yet:** `move`, `restore`, `snapshot`, `memory share`, `watch --notify` banners and the HQ bridge. `machine add` runs from a Mac (adding a Mac from the PC is not supported yet). Windows' own `ssh.exe` hangs after the command ends when it is started from inside an SSH session, so a command that came in over SSH and must reach another seat hands its ssh call to the host.
+
 ## Endpoints (bots and other programs)
 
 Not everything worth messaging is a terminal pane: a Slack bot, a script, a notifier. Register it as an **endpoint** on the Mac where it runs, and agents send to it like any target:
@@ -139,11 +161,11 @@ Under the hood: Claude Code's session is read from its per-process session file,
 
 ## How it works
 
-AppleScript automation reads pane screens and types into sessions; `ps` on each pane's tty identifies the occupant. Shell commands are wrapped in sentinels that carry the exit code; agent prompts poll the TUI's busy/idle/prompt chrome. Long answers use `--mailbox`: the agent writes its full reply to a file instead of the screen.
+AppleScript automation reads pane screens and types into sessions; `ps` on each pane's tty identifies the occupant. On Windows the termbus host owns the panes (ConPTY + a headless xterm screen) and reads the process table instead (see [Windows PCs](#windows-pcs)). Shell commands are wrapped in sentinels that carry the exit code; agent prompts poll the TUI's busy/idle/prompt chrome. Long answers use `--mailbox`: the agent writes its full reply to a file instead of the screen.
 
 ## Requirements
 
-- macOS + iTerm2 (grant Automation permission on first use)
+- macOS + iTerm2 (grant Automation permission on first use), or Windows 10/11 with the termbus host (`termbus host install`)
 - Node ≥ 20
 
 ## Busy panes
@@ -192,7 +214,7 @@ Messages you type in HQ reach agents as `from=hq` (you); messages the Conductor 
 
 ## Roadmap
 
-tmux / kitty / WezTerm backends · hook-based event feed · message ledger with groups & broadcast. Roadmap is pulled by users — [open an issue](https://github.com/ibaad-syed/termbus/issues) with what you'd use.
+tmux / kitty / WezTerm backends · move/restore on Windows · hook-based event feed · message ledger with groups & broadcast. Roadmap is pulled by users — [open an issue](https://github.com/ibaad-syed/termbus/issues) with what you'd use.
 
 Backends implement a 3-method interface (`listPanes/readScreen/sendText`) — contributions welcome.
 

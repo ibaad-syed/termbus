@@ -29,6 +29,10 @@ export interface Backend {
   tabTitles?(): Promise<Array<{ windowIndex: number; tabIndex: number; title: string }> | null>
   /** Optional: name the tabs holding these panes (restore). Returns the panes it could not name. */
   setTabTitles?(titles: Array<{ paneId: string; title: string }>): Promise<string[]>
+  /** Optional (hosts that own their panes, e.g. Windows): the pane's processes as `ps -o pid=,ppid=,stat=,command=` rows. */
+  paneProcesses?(tty: string): Promise<string | null>
+  /** Optional: close a pane (its process is ended). */
+  closePane?(paneId: string): Promise<void>
 }
 
 /** Agent kinds are registry ids (src/core/agents.ts): the built-ins below,
@@ -56,4 +60,12 @@ export interface CreatePaneOptions {
   command?: string
   /** profile name; unknown names fall back to the default profile */
   profile?: string
+  /** Windows host only: run this program directly (no shell line), in cwd, with these extra variables */
+  argv?: string[]
+  cwd?: string
+  env?: Record<string, string>
+  /** Windows host only: when the program ends, keep the pane with a shell in it (as a launch script's `exec $SHELL`) */
+  thenShell?: boolean
+  /** Windows host only: type this into the agent's composer once it is ready (the spawn task) */
+  firstMessage?: { kind: string; text: string }
 }

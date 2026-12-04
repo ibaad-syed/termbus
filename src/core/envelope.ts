@@ -69,9 +69,25 @@ export function classifyAncestry(rows: PsRow[], startPid: number, maxDepth = 25)
 }
 
 export async function detectSenderKind(): Promise<SenderKind> {
+  if (process.platform === 'win32') return windowsSenderKind()
   try {
     const { stdout } = await execFileP('ps', ['-ax', '-o', 'pid=,ppid=,comm='])
     return classifyAncestry(parsePsTable(stdout), process.pid)
+  } catch {
+    return 'unknown'
+  }
+}
+
+/** Windows: no ps ancestry; a command run inside a host pane is sent by that pane's program. */
+async function windowsSenderKind(): Promise<SenderKind> {
+  if (!process.env.TERMBUS_PANE_ID) return 'unknown'
+  try {
+    const { detectBackend } = await import('../backends/detect.js')
+    const { occupantForPane } = await import('./occupant.js')
+    const self = (await detectBackend().listPanes()).find((p) => p.isSelf)
+    if (!self) return 'unknown'
+    const occ = await occupantForPane(self)
+    return occ.kind === 'command' || occ.kind === 'unknown' ? 'shell' : occ.kind
   } catch {
     return 'unknown'
   }

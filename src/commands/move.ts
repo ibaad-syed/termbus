@@ -21,7 +21,7 @@ import {
   type Placement,
   type ResolvedPlacement,
 } from '../core/placement.js'
-import type { Backend, Pane } from '../core/types.js'
+import type { Backend, CreatePaneOptions, Pane } from '../core/types.js'
 import { carryAgents, defaultRoots, type MovableAgent, type MoveContext } from '../move/move.js'
 import { mapPath } from '../move/transfer.js'
 import { liveAgents, snapshotFile, terminalInstance } from '../restore/capture.js'
@@ -246,7 +246,7 @@ export async function importSnapshotFromStdin(): Promise<void> {
 }
 
 /** Open on this Mac where `where` says: a window, a tab of a window, or a split. Returns the new pane's id. */
-export async function openPlaced(backend: Backend, where: ResolvedPlacement, opts: { command: string }): Promise<string> {
+export async function openPlaced(backend: Backend, where: ResolvedPlacement, opts: CreatePaneOptions): Promise<string> {
   if (where.kind === 'tab') {
     if (!backend.createTab) throw new TermbusError(`the ${backend.name} backend cannot open tabs`)
     return backend.createTab(where.nearId, opts)

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { decodeArgv64 } from './core/argv64.js'
 import { TermbusError } from './core/errors.js'
 
 const HELP = `termbus — talk between terminal panes (iTerm2)
@@ -19,6 +20,7 @@ Usage:
   termbus machine add <name> <ssh-target>  connect another Mac (or another user on this one); also list/remove/name
   termbus move <pane> <machine>            continue a claude/codex conversation on another Mac (branch, transcript, memory)
   termbus spawn <machine|here> --cwd <dir> --prompt "…"   start a NEW claude/codex session with a task (--worktree, --notify; see spawn --help)
+  termbus host install|status|show <target>   Windows: the host that owns this PC's panes (see host --help)
   termbus endpoint add <name> --exec "<cmd>" [--on <machine>]   message a program (a bot) as bot:<name>; also list/remove
   termbus memory share [path|--global]     share a project's Claude memory with your other Macs (status/sync/unshare)
   termbus snapshot [--uninstall]           agents are remembered automatically; this saves now (or turns it off)
@@ -49,7 +51,7 @@ on another Mac: @all@mini, @api@mini; everywhere: @all@*.
 Never re-send after a timeout — use \`termbus check\` and keep waiting.`
 
 async function main(): Promise<void> {
-  const [cmd, ...rest] = process.argv.slice(2)
+  const [cmd, ...rest] = decodeArgv64(process.argv.slice(2))
   await (await import('./restore/autosave.js')).ensureAutosave(cmd, rest)
   switch (cmd) {
     case 'list':
@@ -87,6 +89,8 @@ async function main(): Promise<void> {
       return (await import('./commands/trust.js')).cmdTrust(rest)
     case 'spawn':
       return (await import('./commands/spawn.js')).cmdSpawn(rest)
+    case 'host':
+      return (await import('./commands/host.js')).cmdHost(rest)
     case 'spawn-watch':
       return (await import('./commands/spawn.js')).cmdSpawnWatch(rest)
     case 'open-agent':

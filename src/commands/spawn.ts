@@ -4,6 +4,8 @@ import { homedir, userInfo } from 'node:os'
 import { dirname, join } from 'node:path'
 import { parseArgs, promisify } from 'node:util'
 import { detectBackend } from '../backends/detect.js'
+import type { WindowsHostBackend } from '../backends/winhost.js'
+import { readConfig } from '../core/config.js'
 import { paneState, isAgentKind } from '../core/delivery.js'
 import { buildEnvelope, detectSenderKind, envelopeId, type Sender } from '../core/envelope.js'
 import { TermbusError } from '../core/errors.js'
@@ -14,7 +16,7 @@ import { parseRemoteJson, runTermbus } from '../core/remote.js'
 import { forwardedSender, remoteContext, seatRegistry, SENDER_OPTIONS } from '../core/seats.js'
 import {
   finishedNotice,
-  insideHome,
+  insideRoots,
   MAX_SPAWN_PROMPT,
   newClaudeSessionId,
   parseExtraFlags,
@@ -22,12 +24,13 @@ import {
   spawnArgv,
   spawnLine,
   watchStep,
+  windowsAgentLine,
   worktreeDir,
   type SpawnKind,
 } from '../core/spawn-task.js'
 import { claudeTrustedBy, codexTrustedBy, setClaudeTrust, setCodexTrust } from '../core/trust.js'
 import { probeAgentIdentity } from '../restore/identity.js'
-import { launchScript } from '../restore/resume-command.js'
+import { launchScript, shellQuote } from '../restore/resume-command.js'
 import { snapshotFile } from '../restore/capture.js'
 import { openPlaced, targetPlacement } from './move.js'
 import { mapPath } from '../move/transfer.js'
@@ -35,11 +38,13 @@ import { mapPath } from '../move/transfer.js'
 const execFileP = promisify(execFile)
 
 const USAGE = `usage: termbus spawn <machine|here> --cwd <dir> (--prompt "<task>" | --prompt-file <path|->)
-         [--kind claude|codex] [--worktree <branch> [--base <ref>]] [--in-checkout]
+         [--kind claude|codex|shell] [--worktree <branch> [--base <ref>]] [--in-checkout]
          [--window | --tab [<window>] | --split <pane> [--horizontal]] [--title <t>]
          [--flags "<extra agent flags>"] [--trust] [--notify <target>] [--json]
 Starts a NEW claude (default) or codex session in <dir> on that Mac, with the task
 as its first message, and prints where it runs (label, session id, tty).
+  --kind shell         a plain shell pane in <dir> (PowerShell on Windows); --prompt, if
+                       given, is a command it runs
   --worktree <branch>  run in <repo>/.worktrees/<branch> (made with git worktree add;
                        a new branch starts at --base, default the checkout's HEAD)
   --in-checkout        allow running in a repo's main checkout (refused by default)
@@ -57,7 +62,7 @@ interface SpawnResult {
   label: string
   paneId: string
   tty: string
-  kind: SpawnKind
+  kind: SpawnKind | 'shell'
   sessionId: string | null
   cwd: string
   trusted: boolean
@@ -98,18 +103,19 @@ export async function cmdSpawn(argv: string[]): Promise<void> {
     return
   }
   if (positionals.length > 1) throw new TermbusError(`spawn takes one machine, got: ${positionals.join(' ')} — quote the task: --prompt "…"`, 2)
-  const kind = (values.kind ?? 'claude') as SpawnKind
-  if (kind !== 'claude' && kind !== 'codex') throw new TermbusError(`--kind must be claude or codex, got "${values.kind}"`, 2)
+  const kind = (values.kind ?? 'claude') as SpawnKind | 'shell'
+  if (kind !== 'claude' && kind !== 'codex' && kind !== 'shell') throw new TermbusError(`--kind must be claude, codex or shell, got "${values.kind}"`, 2)
+  if (kind === 'shell' && (values.flags || values.trust || values.notify)) throw new TermbusError('--flags, --trust and --notify are for agents, not --kind shell', 2)
   if (!values.cwd) throw new TermbusError('spawn needs --cwd <dir> (a folder on the Mac it runs on)', 2)
   if (values.prompt !== undefined && values['prompt-file'] !== undefined) throw new TermbusError('pick one of --prompt and --prompt-file', 2)
   const prompt =
     values['prompt-file'] !== undefined
       ? readFileSync(values['prompt-file'] === '-' ? 0 : values['prompt-file'], 'utf8')
       : (values.prompt ?? '')
-  if (!prompt.trim()) throw new TermbusError('spawn needs a task: --prompt "<task>" or --prompt-file <path>', 2)
+  if (!prompt.trim() && kind !== 'shell') throw new TermbusError('spawn needs a task: --prompt "<task>" or --prompt-file <path>', 2)
   if (prompt.length > MAX_SPAWN_PROMPT) throw new TermbusError(`the task is ${prompt.length} characters; the limit is ${MAX_SPAWN_PROMPT} — put it in a file there and point the agent at it`, 2)
   if (values.base && !values.worktree) throw new TermbusError('--base goes with --worktree', 2)
-  parseExtraFlags(kind, values.flags) // refuse bad flags here, before anything opens
+  if (kind !== 'shell') parseExtraFlags(kind, values.flags) // refuse bad flags here, before anything opens
 
   const reg = seatRegistry()
   const machine = where.toLowerCase()
@@ -176,7 +182,7 @@ function print(r: SpawnResult, json: boolean): void {
   }
   console.log(`spawned ${r.kind} ${r.label} ${r.placement}${r.sessionId ? ` — session ${r.sessionId}` : ''}`)
   console.log(`  cwd ${r.cwd}${r.worktree ? ` (worktree, branch ${r.worktree})` : ''}  tty ${r.tty}`)
-  if (!r.trusted) console.log(`  the folder is not trusted for ${r.kind} there: it will ask "Is this a project you trust?" first (--trust to mark it)`)
+  if (!r.trusted && r.kind !== 'shell') console.log(`  the folder is not trusted for ${r.kind} there: it will ask "Is this a project you trust?" first (--trust to mark it)`)
   if (r.notify) console.log(`  ${r.notify} gets a message when it finishes, exits or stops at a prompt`)
   console.log(`  follow it with: termbus check ${r.label}   ·   termbus send ${r.label} "…" --queue`)
 }
@@ -198,7 +204,8 @@ function qualifyNotify(reg: Registry | null, target: string): string {
 }
 
 interface HereOptions {
-  kind: SpawnKind
+  /** shell: a plain shell pane in cwd; the prompt, if any, is a command it runs */
+  kind: SpawnKind | 'shell'
   cwd: string
   prompt: string
   worktree: string | null
@@ -271,7 +278,16 @@ async function spawnHere(o: HereOptions): Promise<SpawnResult> {
     throw new TermbusError(`no such folder on this Mac: ${o.cwd}`, 2)
   }
   if (!statSync(cwd).isDirectory()) throw new TermbusError(`not a folder: ${o.cwd}`, 2)
-  if (!insideHome(cwd, home)) throw new TermbusError(`--cwd must be inside your home folder (${home})`, 2)
+  const roots = [home, ...(readConfig().spawnRoots ?? []).flatMap((r) => {
+    try {
+      return [realpathSync(r)]
+    } catch {
+      return []
+    }
+  })]
+  if (!insideRoots(cwd, roots)) {
+    throw new TermbusError(`--cwd must be inside your home folder (${home})${roots.length > 1 ? ` or ${roots.slice(1).join(', ')}` : ''} — more folders go in ~/.termbus/config.json "spawnRoots"`, 2)
+  }
   if (o.worktree) cwd = await prepareWorktree(cwd, o.worktree, o.base)
   else if (!o.inCheckout) {
     const place = await gitPlace(cwd)
@@ -283,27 +299,35 @@ async function spawnHere(o: HereOptions): Promise<SpawnResult> {
       )
     }
   }
-  const flags = parseExtraFlags(o.kind, o.flags)
+  const kind = o.kind
+  if (kind === 'shell') return shellHere(o, cwd)
+  const flags = parseExtraFlags(kind, o.flags)
 
   if (o.trust) {
-    if (o.kind === 'claude') setClaudeTrust(cwd)
+    if (kind === 'claude') setClaudeTrust(cwd)
     else setCodexTrust(cwd)
   }
-  const trusted = !!(o.kind === 'claude' ? claudeTrustedBy(cwd) : codexTrustedBy(cwd))
+  const trusted = !!(kind === 'claude' ? claudeTrustedBy(cwd) : codexTrustedBy(cwd))
 
-  const sessionId = o.kind === 'claude' ? newClaudeSessionId() : null
+  const sessionId = kind === 'claude' ? newClaudeSessionId() : null
   const first = `${buildEnvelope(o.sender, envelopeId())} ${o.prompt.trimStart()}`
-  const line = spawnLine(cwd, spawnArgv(o.kind, first, flags, sessionId))
-  const launchDir = join(dirname(snapshotFile()), 'launch')
-  mkdirSync(launchDir, { recursive: true, mode: 0o700 })
-  const script = join(launchDir, `spawn-${envelopeId()}.sh`)
-  writeFileSync(script, launchScript(userInfo().shell || process.env.SHELL || '/bin/zsh', line), { mode: 0o700 })
-  chmodSync(script, 0o700)
-
   const backend = detectBackend()
   const placement = normalizePlacement(o.placement ?? { kind: 'window' }, o.reg, null)
   const where = placement.kind === 'window' ? ({ kind: 'window' } as const) : resolvePlacement(await backend.listPanes(), placement, 'this Mac')
-  const paneId = await openPlaced(backend, where, { command: /\s/.test(script) ? `"${script}"` : script })
+  let paneId: string
+  if (process.platform === 'win32') {
+    // the host runs it in a PowerShell pane and types the task in when the composer is up
+    const command = readConfig().agentCommands?.[kind] ?? kind
+    paneId = await openPlaced(backend, where, { command: windowsAgentLine(command, flags, sessionId), cwd, firstMessage: { kind: kind, text: first } })
+  } else {
+    const line = spawnLine(cwd, spawnArgv(kind, first, flags, sessionId))
+    const launchDir = join(dirname(snapshotFile()), 'launch')
+    mkdirSync(launchDir, { recursive: true, mode: 0o700 })
+    const script = join(launchDir, `spawn-${envelopeId()}.sh`)
+    writeFileSync(script, launchScript(userInfo().shell || process.env.SHELL || '/bin/zsh', line), { mode: 0o700 })
+    chmodSync(script, 0o700)
+    paneId = await openPlaced(backend, where, { command: /\s/.test(script) ? `"${script}"` : script })
+  }
   if (o.title && where.kind !== 'split') await backend.setTabTitles?.([{ paneId, title: o.title }]).catch(() => [])
 
   const pane = (await backend.listPanes()).find((p) => p.id === paneId)
@@ -312,20 +336,55 @@ async function spawnHere(o: HereOptions): Promise<SpawnResult> {
   let id = sessionId
   if (!id && pane) id = await codexSessionFor(backend, paneId, pane.tty)
 
-  if (o.notify && pane) startWatcher({ paneId, label, kind: o.kind, sessionId: id, cwd, notify: o.notify })
+  if (o.notify && pane) startWatcher({ paneId, label, kind, sessionId: id, cwd, notify: o.notify })
 
   return {
     machine: o.reg?.self.name ?? 'here',
     label,
     paneId,
     tty,
-    kind: o.kind,
+    kind,
     sessionId: id,
     cwd,
     trusted,
     worktree: o.worktree,
     placement: describePlacement(where, o.reg?.self.name ?? 'this Mac'),
     notify: o.notify,
+  }
+}
+
+/** `--kind shell`: a plain shell pane in cwd (PowerShell on Windows), running the prompt as a command if there is one. */
+async function shellHere(o: HereOptions, cwd: string): Promise<SpawnResult> {
+  const backend = detectBackend()
+  const placement = normalizePlacement(o.placement ?? { kind: 'window' }, o.reg, null)
+  const where = placement.kind === 'window' ? ({ kind: 'window' } as const) : resolvePlacement(await backend.listPanes(), placement, 'this Mac')
+  const command = o.prompt.trim()
+  let paneId: string
+  if (process.platform === 'win32') {
+    paneId = await openPlaced(backend, where, { cwd, ...(command ? { command } : {}) })
+  } else {
+    const userShell = userInfo().shell || process.env.SHELL || '/bin/zsh'
+    const launchDir = join(dirname(snapshotFile()), 'launch')
+    mkdirSync(launchDir, { recursive: true, mode: 0o700 })
+    const script = join(launchDir, `spawn-${envelopeId()}.sh`)
+    writeFileSync(script, launchScript(userShell, `cd ${shellQuote(cwd)}${command ? `\n${command}` : ''}`), { mode: 0o700 })
+    chmodSync(script, 0o700)
+    paneId = await openPlaced(backend, where, { command: /\s/.test(script) ? `"${script}"` : script })
+  }
+  if (o.title && where.kind !== 'split') await backend.setTabTitles?.([{ paneId, title: o.title }]).catch(() => [])
+  const pane = (await backend.listPanes()).find((p) => p.id === paneId)
+  return {
+    machine: o.reg?.self.name ?? 'here',
+    label: seatLabel(o.reg, pane?.label ?? paneId),
+    paneId,
+    tty: pane?.tty ?? '',
+    kind: 'shell',
+    sessionId: null,
+    cwd,
+    trusted: true,
+    worktree: o.worktree,
+    placement: describePlacement(where, o.reg?.self.name ?? 'this Mac'),
+    notify: null,
   }
 }
 
@@ -353,6 +412,11 @@ interface WatchArgs {
 
 /** A detached `termbus spawn-watch` that outlives this command (and the SSH session that ran it). */
 function startWatcher(w: WatchArgs): void {
+  if (process.platform === 'win32') {
+    const argv = ['spawn-watch', '--pane', w.paneId, '--label', w.label, '--kind', w.kind, '--cwd', w.cwd, '--notify', w.notify, ...(w.sessionId ? ['--session', w.sessionId] : [])]
+    void (detectBackend() as WindowsHostBackend).runDetached(argv).catch(() => undefined)
+    return
+  }
   const child = spawnChild(
     process.execPath,
     [process.argv[1], 'spawn-watch', '--pane', w.paneId, '--label', w.label, '--kind', w.kind, '--cwd', w.cwd, '--notify', w.notify, ...(w.sessionId ? ['--session', w.sessionId] : [])],

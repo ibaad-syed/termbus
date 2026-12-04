@@ -65,6 +65,28 @@ export function insideHome(dir: string, home: string): boolean {
   return dir === home || dir.startsWith(home.endsWith(sep) ? home : home + sep)
 }
 
+/** insideHome for several roots; Windows paths compare without case. */
+export function insideRoots(dir: string, roots: string[], platform: string = process.platform): boolean {
+  if (platform !== 'win32') return roots.some((r) => insideHome(dir, r))
+  const norm = (p: string) => p.toLowerCase().replace(/\//g, '\\').replace(/\\+$/, '')
+  return roots.some((r) => norm(dir) === norm(r) || norm(dir).startsWith(`${norm(r)}\\`))
+}
+
+/**
+ * Windows: the PowerShell line a spawned pane runs (the pane stays a
+ * PowerShell afterwards). The task is NOT an argument here: the agent may
+ * start through a .cmd wrapper, and cmd.exe would read `&`, `|`, `%` in it;
+ * the host types it into the composer instead (CreatePaneOptions.firstMessage).
+ * Flags are plain words, checked here for the same reason.
+ */
+export function windowsAgentLine(command: string, flags: string[], sessionId: string | null): string {
+  const bad = flags.find((f) => !/^[A-Za-z0-9._:/=@+,\\-]+$/.test(f))
+  if (bad) throw new TermbusError(`--flags: "${bad}" has characters a Windows command line would read (only letters, digits and . _ : / = @ + , - \\)`, 2)
+  const q = (s: string) => `'${s.replace(/'/g, "''")}'`
+  const id = sessionId ? ['--session-id', sessionId] : []
+  return `& ${q(command)} ${[...flags, ...id].map(q).join(' ')}`.trimEnd()
+}
+
 /** The notice the spawned session's watcher sends when the worker stops. */
 export function finishedNotice(o: {
   label: string

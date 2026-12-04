@@ -85,7 +85,7 @@ export async function cmdList(argv: string[]): Promise<void> {
   const { values } = parseArgs({ args: argv, options: { json: { type: 'boolean' }, here: { type: 'boolean' } } })
   const reg = values.here ? null : seatRegistry()
   const backend = detectBackend()
-  if (values.here && process.env.SSH_CONNECTION) await assertDrivable()
+  if (values.here && process.env.SSH_CONNECTION && process.platform === 'darwin') await assertDrivable()
   const remote = reg && otherSeats(reg).length > 0 ? listOtherSeats(remoteContext(reg)) : null
   const localPanes = async () => {
     const panes = await backend.listPanes()
