@@ -35,6 +35,12 @@ export type ServiceOp =
   | 'setTabTitles'
   | 'automation'
   | 'restart'
+  // the Windows host (src/host): panes it owns
+  | 'paneProcesses'
+  | 'closePane'
+  | 'showPane'
+  | 'runDetached'
+  | 'sshExec'
 
 export interface ServiceRequest {
   v: number
@@ -48,11 +54,19 @@ export type ServiceResponse =
   | { v: number; ok: true; result: unknown }
   | { v: number; ok: false; error: { message: string; exitCode: number } }
 
-export function serviceSocketPath(env: Record<string, string | undefined> = process.env, home = homedir()): string {
+export function serviceSocketPath(env: Record<string, string | undefined> = process.env, home = homedir(), platform: string = process.platform): string {
   if (env.TERMBUS_AGENT_SOCKET) return env.TERMBUS_AGENT_SOCKET
+  // Windows: the termbus host's named pipe (one per user; src/host/server.ts)
+  if (platform === 'win32') return hostPipePath(env)
   const p = join(home, '.termbus', 'run', 'agent.sock')
   // a Unix socket path must stay under 104 bytes
   return p.length < 100 ? p : `/tmp/termbus-run-${process.getuid?.() ?? 'u'}/agent.sock`
+}
+
+/** `\\.\pipe\termbus-<user>`: where the Windows host listens. */
+export function hostPipePath(env: Record<string, string | undefined> = process.env): string {
+  const user = (env.USERNAME ?? env.USER ?? 'user').toLowerCase().replace(/[^a-z0-9._-]+/g, '-')
+  return `\\\\.\\pipe\\termbus-${user}`
 }
 
 /** The service could not be reached at all (not running, old version, socket gone). */

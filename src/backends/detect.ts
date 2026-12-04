@@ -3,6 +3,7 @@ import type { Backend } from '../core/types.js'
 import { serviceSocketPath } from '../service/protocol.js'
 import { AppleScriptBackend, osaTimeoutMs, selfSessionIdFromEnv } from './applescript.js'
 import { reachedOverSsh, ServiceBackend } from './service.js'
+import { selfPaneIdFromEnv, WindowsHostBackend } from './winhost.js'
 
 export function detectBackend(env: Record<string, string | undefined> = process.env): Backend {
   // Controlling iTerm2 does not require running inside it: launchd services,
@@ -18,7 +19,11 @@ export function detectBackend(env: Record<string, string | undefined> = process.
     }
     return new AppleScriptBackend(self)
   }
+  if (process.platform === 'win32') {
+    // the termbus host owns the panes (src/host); every call, local or over SSH, goes to its pipe
+    return new WindowsHostBackend(serviceSocketPath(env), selfPaneIdFromEnv(env), osaTimeoutMs(env) ?? 20_000)
+  }
   throw new TermbusError(
-    'unsupported platform — termbus v1 supports iTerm2 on macOS. (tmux/kitty/wezterm backends are on the roadmap; PRs welcome.)',
+    'unsupported platform — termbus supports iTerm2 on macOS and its own host on Windows. (tmux/kitty/wezterm backends are on the roadmap; PRs welcome.)',
   )
 }

@@ -37,6 +37,7 @@ The user may have several Macs (or several users on one Mac) connected with `ter
 - `termbus memory share` (in a project folder) shares that project's Claude memory with the other seats, keyed by its git remote; `memory status` / `memory sync`. Only when the user asks.
 - `termbus machine add <name> <ssh-target>` connects a new Mac. If key login is not set up it stops and prints an `ssh-copy-id` command: **never try to type or obtain a password yourself** — tell the user to run it in their own terminal (in Claude Code, prefixed with `! `). Installing Tailscale or authorizing a key are questions for the user, not you.
 - `termbus machine list` shows seats and whether they are online.
+- A seat can be a **Windows PC**. Its panes belong to the termbus host there (PowerShell panes; `ask` on one returns PowerShell output and exit code), and targets look the same (`windows:w1.t1.p1`). `termbus spawn <pc> --kind shell --cwd 'D:\work'` opens a plain PowerShell pane; `termbus host show <pc>:<label>` opens a window on that PC's screen showing the pane — only when the user asks, since it appears on their screen. If a Windows seat says the termbus host is not running, someone must be signed in to Windows there (`termbus host install` sets it up). `move`/`restore` do not work with Windows yet.
 
 ## Endpoints (bots and other programs)
 

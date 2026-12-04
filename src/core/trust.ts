@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
+import { readConfig } from './config.js'
 import { basename, dirname, join } from 'node:path'
 
 /**
@@ -13,7 +14,10 @@ import { basename, dirname, join } from 'node:path'
  */
 
 export function claudeJsonFile(env: Record<string, string | undefined> = process.env, home = homedir()): string {
-  return env.TERMBUS_CLAUDE_JSON ?? join(home, '.claude.json')
+  if (env.TERMBUS_CLAUDE_JSON) return env.TERMBUS_CLAUDE_JSON
+  // Claude keeps .claude.json inside CLAUDE_CONFIG_DIR when one is set
+  const dir = readConfig().claudeConfigDir
+  return dir ? join(dir, '.claude.json') : join(home, '.claude.json')
 }
 
 export function codexConfigFile(env: Record<string, string | undefined> = process.env, home = homedir()): string {
@@ -45,8 +49,13 @@ export function claudeTrustedBy(dir: string, file = claudeJsonFile()): string | 
   } catch {
     return null
   }
-  for (const d of selfAndParents(dir)) if (j.projects?.[d]?.hasTrustDialogAccepted === true) return d
+  for (const d of selfAndParents(dir)) if (j.projects?.[claudeProjectKey(d)]?.hasTrustDialogAccepted === true) return d
   return null
+}
+
+/** Claude Code keys projects by path; on Windows with forward slashes (`D:/work/repo`). */
+export function claudeProjectKey(dir: string, platform: string = process.platform): string {
+  return platform === 'win32' ? dir.replace(/\\/g, '/') : dir
 }
 
 /**
@@ -60,7 +69,7 @@ export function updateJsonAtomically<T>(file: string, fn: (j: T) => T | null): '
     let mtime = 0
     let mode = 0o600
     if (existsSync(file)) {
-      raw = readFileSync(file, 'utf8')
+      raw = readFileSync(file, 'utf8').replace(/^\uFEFF/, '') // a BOM (Windows editors) is not JSON
       const st = statSync(file)
       mtime = st.mtimeMs
       mode = st.mode & 0o777
@@ -84,9 +93,10 @@ export function updateJsonAtomically<T>(file: string, fn: (j: T) => T | null): '
 /** Mark `dir` trusted for Claude Code (its own entry; every other key kept). */
 export function setClaudeTrust(dir: string, file = claudeJsonFile()): 'set' | 'already' {
   if (claudeTrustedBy(dir, file)) return 'already'
+  const key = claudeProjectKey(dir)
   const r = updateJsonAtomically<ClaudeJson>(file, (j) => {
-    if (j.projects?.[dir]?.hasTrustDialogAccepted === true) return null
-    return { ...j, projects: { ...(j.projects ?? {}), [dir]: { ...(j.projects?.[dir] ?? {}), hasTrustDialogAccepted: true } } }
+    if (j.projects?.[key]?.hasTrustDialogAccepted === true) return null
+    return { ...j, projects: { ...(j.projects ?? {}), [key]: { ...(j.projects?.[key] ?? {}), hasTrustDialogAccepted: true } } }
   })
   return r === 'written' ? 'set' : 'already'
 }

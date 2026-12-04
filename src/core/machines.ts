@@ -25,6 +25,8 @@ export interface MachineEntry {
   version?: string
   /** the name that seat calls itself, when it differs from ours for it */
   selfName?: string
+  /** a Windows PC (commands go through cmd.exe there, not zsh); absent = a Mac */
+  os?: 'windows'
   addedAt?: number
 }
 
@@ -97,6 +99,7 @@ export function loadRegistry(path = machinesFile()): Registry | null {
           ...(Array.isArray(m.bin) && m.bin.length === 2 && m.bin.every((x) => typeof x === 'string') ? { bin: m.bin } : {}),
           ...(typeof m.version === 'string' ? { version: m.version } : {}),
           ...(typeof m.selfName === 'string' && validSeatName(m.selfName) ? { selfName: m.selfName } : {}),
+          ...(m.os === 'windows' ? { os: 'windows' as const } : {}),
           ...(typeof m.addedAt === 'number' ? { addedAt: m.addedAt } : {}),
         }
       }

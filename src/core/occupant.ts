@@ -7,7 +7,8 @@ import type { AgentKind, Occupant, Pane } from './types.js'
 
 const execFileP = promisify(execFile)
 
-const SHELLS = new Set(['zsh', 'bash', 'fish', 'sh', 'dash', 'tcsh', 'csh', 'ksh', 'nu'])
+// powershell/pwsh/cmd: the Windows host's panes (src/host/winprocs.ts names processes this way)
+const SHELLS = new Set(['zsh', 'bash', 'fish', 'sh', 'dash', 'tcsh', 'csh', 'ksh', 'nu', 'powershell', 'pwsh', 'cmd'])
 
 interface PsRow {
   pid: number
@@ -74,13 +75,8 @@ export function classifyPs(psOutput: string): Occupant {
 export async function agentProcessForTty(
   tty: string,
 ): Promise<{ kind: AgentKind; pid: number; command: string } | null> {
-  const ttyName = tty.replace(/^\/dev\//, '')
-  let stdout: string
-  try {
-    ;({ stdout } = await execFileP('ps', ['-t', ttyName, '-o', 'pid=,ppid=,stat=,command=']))
-  } catch {
-    return null
-  }
+  const stdout = await psTty(tty)
+  if (stdout === null) return null
   const occ = classifyPs(stdout)
   const fg = foregroundProcess(stdout)
   if (!isAgentKind(occ.kind) || !fg) return null
@@ -88,17 +84,13 @@ export async function agentProcessForTty(
 }
 
 export async function occupantForTty(tty: string): Promise<Occupant> {
-  const ttyName = tty.replace(/^\/dev\//, '')
-  try {
-    const { stdout } = await execFileP('ps', ['-t', ttyName, '-o', 'pid=,ppid=,stat=,command='])
-    return classifyPs(stdout)
-  } catch {
-    return { kind: 'unknown', command: null } // ps exits 1 when tty has no processes
-  }
+  const out = await psTty(tty)
+  return out === null ? { kind: 'unknown', command: null } : classifyPs(out)
 }
 
 /** The process start time as ps renders it, in UTC and in local time (pid reuse guard). */
 export async function processStart(pid: number): Promise<string[] | null> {
+  if (process.platform === 'win32') return null // no ps; marks there bind to the command line only
   const out: string[] = []
   for (const env of [{ ...process.env, TZ: 'UTC' }, process.env]) {
     try {
@@ -112,6 +104,12 @@ export async function processStart(pid: number): Promise<string[] | null> {
 }
 
 async function psTty(tty: string): Promise<string | null> {
+  if (process.platform === 'win32') {
+    // no ttys on Windows: the host that owns the pane reads its process tree
+    const { detectBackend } = await import('../backends/detect.js')
+    const out = await detectBackend().paneProcesses?.(tty).catch(() => null)
+    return out ? out : null
+  }
   try {
     const { stdout } = await execFileP('ps', ['-t', tty.replace(/^\/dev\//, ''), '-o', 'pid=,ppid=,stat=,command='])
     return stdout

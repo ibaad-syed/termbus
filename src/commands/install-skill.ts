@@ -2,6 +2,7 @@ import { cpSync, existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { readConfig } from '../core/config.js'
 import { TermbusError } from '../core/errors.js'
 
 export function packageRoot(): string {
@@ -17,7 +18,7 @@ export function packageRoot(): string {
 export function installSkill(home: string = homedir()): string {
   const src = join(packageRoot(), 'skills', 'claude', 'termbus')
   if (!existsSync(src)) throw new TermbusError(`bundled skill not found at ${src}`)
-  const dest = join(home, '.claude', 'skills', 'termbus')
+  const dest = join(readConfig().claudeConfigDir ?? join(home, '.claude'), 'skills', 'termbus')
   mkdirSync(dest, { recursive: true })
   cpSync(src, dest, { recursive: true })
   return dest

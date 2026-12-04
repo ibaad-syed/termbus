@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { shellQuote } from '../restore/resume-command.js'
+import { encodeArgv64 } from './argv64.js'
 import { TermbusError } from './errors.js'
 import type { MachineEntry, Registry } from './machines.js'
 
@@ -32,6 +33,28 @@ export interface RunOptions {
 export type Runner = (file: string, args: string[], opts?: RunOptions) => Promise<RunResult>
 
 export const defaultRunner: Runner = (file, args, opts = {}) =>
+  viaWindowsHost(file, opts) ? hostRunner(file, args, opts) : spawnRunner(file, args, opts)
+
+/**
+ * Windows: ssh.exe started inside an sshd session hangs after the remote
+ * command ends (it works from the person's own session). A command that came
+ * in over SSH therefore runs its ssh/scp through the termbus host.
+ */
+function viaWindowsHost(file: string, opts: RunOptions, env: Record<string, string | undefined> = process.env): boolean {
+  return process.platform === 'win32' && !!env.SSH_CONNECTION && (file === 'ssh' || file === 'scp') && !opts.inherit && !opts.cwd && !opts.env
+}
+
+async function hostRunner(file: string, args: string[], opts: RunOptions): Promise<RunResult> {
+  const { callService, serviceSocketPath } = await import('../service/protocol.js')
+  const timeoutMs = opts.timeoutMs ?? 60_000
+  try {
+    return (await callService(serviceSocketPath(), 'sshExec', { file, args, input: opts.input, timeoutMs }, { timeoutMs, replyMs: timeoutMs + 10_000 })) as RunResult
+  } catch (e) {
+    return { code: 255, stdout: '', stderr: `termbus host could not run ${file}: ${e instanceof Error ? e.message : String(e)}` }
+  }
+}
+
+const spawnRunner: Runner = (file, args, opts = {}) =>
   new Promise((resolve) => {
     const child = spawn(file, args, {
       cwd: opts.cwd,
@@ -96,7 +119,11 @@ export function controlDir(home = homedir()): string {
  * went to sleep mid-call, and one shared connection per seat for 60 s so a
  * `list` across seats costs one handshake.
  */
-export function sshOptions(dir = controlDir(), o: { acceptNew?: boolean } = {}): string[] {
+export function sshOptions(dir = controlDir(), o: { acceptNew?: boolean; platform?: string } = {}): string[] {
+  // Windows' OpenSSH client has no connection sharing (ControlMaster): one handshake per call there
+  if ((o.platform ?? process.platform) === 'win32') {
+    return ['-o', 'BatchMode=yes', ...(o.acceptNew ? ['-o', 'StrictHostKeyChecking=accept-new'] : []), '-o', 'ConnectTimeout=3', '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2']
+  }
   return [
     '-o', 'BatchMode=yes',
     // only `machine add` takes a host key it has never seen (and never a changed one)
@@ -111,10 +138,22 @@ export function sshOptions(dir = controlDir(), o: { acceptNew?: boolean } = {}):
 }
 
 /** The remote command line for `termbus <argv>` on that seat. */
-export function remoteTermbusCommand(entry: Pick<MachineEntry, 'bin'>, argv: string[]): string {
+export function remoteTermbusCommand(entry: Pick<MachineEntry, 'bin' | 'os'>, argv: string[], env: Record<string, string> = {}): string {
+  if (entry.os === 'windows') return windowsTermbusCommand(entry, argv, env)
   if (entry.bin) return [...entry.bin, ...argv].map(shellQuote).join(' ')
   // no known binary: a login shell finds Homebrew's or npm's termbus
   return `/bin/zsh -lc ${shellQuote(['termbus', ...argv].map(shellQuote).join(' '))}`
+}
+
+/**
+ * On a Windows seat sshd runs the command through cmd.exe: the two paths
+ * quoted, and everything else as one base64url word (`--argv64`, decoded by
+ * the CLI), which cmd.exe passes through as it is — no `&`, `|`, `%` or quote
+ * in a message can reach it. Without a recorded binary, `termbus` on PATH.
+ */
+export function windowsTermbusCommand(entry: Pick<MachineEntry, 'bin'>, argv: string[], env: Record<string, string> = {}): string {
+  const head = entry.bin ? entry.bin.map((p) => `"${p}"`).join(' ') : 'termbus'
+  return `${head} ${encodeArgv64(argv, env).join(' ')}`
 }
 
 /** What a remote login shell knows: user, home, host, node, termbus. */
@@ -126,6 +165,8 @@ export interface RemoteFacts {
   termbus: string
   cli: string
   version: string
+  /** 'windows' for a Windows PC; '' for a Mac */
+  os: string
 }
 
 /** One SSH call: an interactive login zsh so nvm/Homebrew paths are there; markers survive rc-file chatter. */
@@ -142,9 +183,40 @@ export function factsScript(): string {
   return `/bin/zsh -ilc ${shellQuote(inner)} </dev/null 2>/dev/null`
 }
 
+/**
+ * The same facts from a Windows seat, in PowerShell (sshd's shell there is
+ * cmd.exe; an encoded command passes through it untouched). `cli` is the
+ * global npm install's dist/cli.js.
+ */
+export function windowsFactsScript(): string {
+  const ps = [
+    "$ProgressPreference = 'SilentlyContinue'",
+    '$node = (Get-Command node -ErrorAction SilentlyContinue).Source',
+    '$tb = (Get-Command termbus -ErrorAction SilentlyContinue).Source',
+    '$cli = $null',
+    "if ($node) { $root = (& npm.cmd root -g 2>$null | Select-Object -First 1); if ($root) { $c = Join-Path $root 'termbus\\dist\\cli.js'; if (Test-Path $c) { $cli = $c } } }",
+    '$ver = $null',
+    'if ($cli) { $ver = (& $node $cli --version 2>$null | Select-Object -First 1) }',
+    '"__TB__user=$env:USERNAME"',
+    '"__TB__home=$env:USERPROFILE"',
+    '"__TB__host=$env:COMPUTERNAME"',
+    '"__TB__node=$node"',
+    '"__TB__termbus=$tb"',
+    '"__TB__cli=$cli"',
+    '"__TB__version=$ver"',
+    '"__TB__os=windows"',
+  ].join('\n')
+  return `powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(ps, 'utf16le').toString('base64')}`
+}
+
+/** cmd.exe's answer to a command it does not know (`true`): the seat is a Windows PC. */
+export function looksLikeWindowsShell(stderr: string): boolean {
+  return /is not recognized as an internal or external command/i.test(stderr)
+}
+
 export function parseFacts(stdout: string): RemoteFacts {
-  const get = (k: string) => stdout.match(new RegExp(`^__TB__${k}=(.*)$`, 'm'))?.[1]?.trim() ?? ''
-  return { user: get('user'), home: get('home'), host: get('host'), node: get('node'), termbus: get('termbus'), cli: get('cli'), version: get('version') }
+  const get = (k: string) => stdout.replace(/\r/g, '').match(new RegExp(`^__TB__${k}=(.*)$`, 'm'))?.[1]?.trim() ?? ''
+  return { user: get('user'), home: get('home'), host: get('host'), node: get('node'), termbus: get('termbus'), cli: get('cli'), version: get('version'), os: get('os') }
 }
 
 export interface RemoteContext {
@@ -202,6 +274,7 @@ export async function runTermbus(
 ): Promise<RunResult> {
   const entry = ctx.reg.machines[machine]
   if (!entry) throw new TermbusError(`no machine "${machine}" — see \`termbus machine list\``)
+  if (entry.os === 'windows') return runTermbusWindows(ctx, machine, entry, argv, opts)
   const env = `TERMBUS_OSA_TIMEOUT_MS=${remoteOsaBudgetMs(opts.timeoutMs ?? 15_000)} `
   // the binary recorded at `machine add`: a non-login SSH session has no nvm/Homebrew PATH
   let res = await sshRun(ctx, machine, env + remoteTermbusCommand(entry, argv), opts)
@@ -221,9 +294,33 @@ export async function runTermbus(
   return res
 }
 
+/** cmd.exe: a missing program is exit 9009 ("not recognized"), a missing path exit 1 with "cannot find the path". */
+const windowsNotFound = (r: RunResult) => r.code === 9009 || (r.code === 1 && /cannot find the path specified|is not recognized as an internal/i.test(r.stderr) && !r.stdout)
+
+async function runTermbusWindows(
+  ctx: RemoteContext,
+  machine: string,
+  entry: MachineEntry,
+  argv: string[],
+  opts: { timeoutMs?: number; input?: string; acceptNew?: boolean },
+): Promise<RunResult> {
+  // the host's calls get the same per-call budget a Mac's osascript gets
+  const env = { TERMBUS_OSA_TIMEOUT_MS: String(remoteOsaBudgetMs(opts.timeoutMs ?? 15_000)) }
+  let res = await sshRun(ctx, machine, windowsTermbusCommand(entry, argv, env), opts)
+  if (entry.bin && windowsNotFound(res)) res = await sshRun(ctx, machine, windowsTermbusCommand({}, argv, env), opts)
+  if (windowsNotFound(res)) {
+    const bin = await relearnBin(ctx, machine)
+    if (!bin) throw new TermbusError(`termbus is not installed on "${machine}" — run \`termbus machine add ${machine} ${entry.ssh}\` again to install it`)
+    entry.bin = bin
+    res = await sshRun(ctx, machine, windowsTermbusCommand(entry, argv, env), opts)
+  }
+  return res
+}
+
 /** The [node, cli.js] an interactive login shell on that Mac finds, saved to machines.json. */
 async function relearnBin(ctx: RemoteContext, machine: string): Promise<string[] | null> {
-  const r = await sshRun(ctx, machine, factsScript(), { timeoutMs: 30_000 }).catch(() => null)
+  const windows = ctx.reg.machines[machine]?.os === 'windows'
+  const r = await sshRun(ctx, machine, windows ? windowsFactsScript() : factsScript(), { timeoutMs: 30_000 }).catch(() => null)
   if (!r) return null
   const f = parseFacts(r.stdout)
   if (!f.node || !f.cli) return null
