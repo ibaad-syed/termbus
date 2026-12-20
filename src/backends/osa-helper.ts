@@ -69,7 +69,8 @@ function run() {
   var buf = ''
   for (;;) {
     var data = stdin.availableData
-    if (data.length === 0) return ''
+    // JXA gives NSData's length as a string ("0"): compare as a number, or EOF spins forever
+    if (Number(data.length) === 0) return ''
     buf += $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding).js
     var nl
     while ((nl = buf.indexOf('\n')) >= 0) {
@@ -126,7 +127,7 @@ interface Job {
 
 export type SpawnHelper = () => ChildProcessWithoutNullStreams
 
-const defaultSpawn: SpawnHelper = () => spawn('osascript', ['-l', 'JavaScript', '-e', HELPER_JS], { stdio: ['pipe', 'pipe', 'pipe'] })
+export const defaultSpawn: SpawnHelper = () => spawn('osascript', ['-l', 'JavaScript', '-e', HELPER_JS], { stdio: ['pipe', 'pipe', 'pipe'] })
 
 /** JSON with every non-ASCII character escaped: the helper decodes chunks as they arrive, and a chunk may end mid-character. */
 export function asciiJson(v: unknown): string {
@@ -293,7 +294,7 @@ export class OsaHelper {
       this.child = null
       this.ready = null
       child.stdin.end()
-      child.unref()
+      for (const h of [child, child.stdout, child.stderr] as Array<{ unref?: () => void }>) h.unref?.()
     }
     this.refreshRef()
     void this.pump()
