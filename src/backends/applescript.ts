@@ -3,6 +3,7 @@ import { promisify } from 'node:util'
 import { TermbusError } from '../core/errors.js'
 import type { Backend, CreatePaneOptions, Pane } from '../core/types.js'
 import { setTabTitlesViaPython } from './iterm-python.js'
+import { HelperLostError, HelperScriptError, HelperUnavailableError, sharedOsaHelper } from './osa-helper.js'
 
 const execFileP = promisify(execFile)
 
@@ -352,6 +353,23 @@ export const AUTOMATION_WAIT_MESSAGE = (ms: number) =>
   'If it was dismissed: System Settings → Privacy & Security → Automation → sshd-keygen-wrapper → iTerm2.'
 
 async function osascript(script: string, args: string[], timeout: number | undefined = osaTimeoutMs()): Promise<string> {
+  // One long-lived osascript for the whole process (see osa-helper.ts): a
+  // process per call opened a WindowServer connection per call, and a polling
+  // bridge's ~100 a minute crashed WindowServer after a day and a half.
+  const helper = sharedOsaHelper()
+  if (helper) {
+    try {
+      return await helper.run(script, args, timeout)
+    } catch (err) {
+      if (err instanceof HelperScriptError) throw osascriptFailure(err.stderr, err.message)
+      if (err instanceof HelperLostError) {
+        if (err.timedOut && timeout) throw new TermbusError(AUTOMATION_WAIT_MESSAGE(timeout), 7)
+        throw new TermbusError(`osascript failed: ${err.message}`)
+      }
+      if (!(err instanceof HelperUnavailableError)) throw err
+      // the helper cannot start here: one osascript for this call, as before
+    }
+  }
   try {
     const { stdout } = await execFileP('osascript', ['-e', script, ...args], {
       maxBuffer: 10 * 1024 * 1024,
@@ -366,22 +384,27 @@ async function osascript(script: string, args: string[], timeout: number | undef
       err && typeof err === 'object' && 'stderr' in err
         ? String((err as { stderr?: unknown }).stderr ?? '')
         : ''
-    const detail = stderr.trim() || (err instanceof Error ? err.message : String(err))
-    if (stderr.includes('-1728') || /can.t get application|application .*(isn.t|not) running|-600/i.test(stderr)) {
-      throw new TermbusError(
-        'iTerm2 is not available. termbus needs iTerm2 installed (and running) on macOS — install from https://iterm2.com, then retry.',
-      )
-    }
-    if (stderr.includes('-1743') || /not allowed|authoriz/i.test(stderr)) {
-      throw new TermbusError(
-        'macOS blocked automation of iTerm2. Fix: System Settings → Privacy & Security → Automation → allow your terminal to control iTerm2, then retry.',
-      )
-    }
-    if (stderr.includes('session not found')) {
-      throw new TermbusError('pane disappeared (session not found) — run `termbus list` again', 2)
-    }
-    throw new TermbusError(`osascript failed: ${detail}`)
+    throw osascriptFailure(stderr, err instanceof Error ? err.message : String(err))
   }
+}
+
+/** termbus's words for a failed osascript, from what it printed on stderr. */
+export function osascriptFailure(stderr: string, fallbackDetail: string): TermbusError {
+  const detail = stderr.trim() || fallbackDetail
+  if (stderr.includes('-1728') || /can.t get application|application .*(isn.t|not) running|-600/i.test(stderr)) {
+    return new TermbusError(
+      'iTerm2 is not available. termbus needs iTerm2 installed (and running) on macOS — install from https://iterm2.com, then retry.',
+    )
+  }
+  if (stderr.includes('-1743') || /not allowed|authoriz/i.test(stderr)) {
+    return new TermbusError(
+      'macOS blocked automation of iTerm2. Fix: System Settings → Privacy & Security → Automation → allow your terminal to control iTerm2, then retry.',
+    )
+  }
+  if (stderr.includes('session not found')) {
+    return new TermbusError('pane disappeared (session not found) — run `termbus list` again', 2)
+  }
+  return new TermbusError(`osascript failed: ${detail}`)
 }
 
 export function selfSessionIdFromEnv(env: Record<string, string | undefined>): string | null {
