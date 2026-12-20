@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.1 — 2026-12-20
+
+- **The bridge no longer crashes macOS's WindowServer.** `termbus bridge` (and `snapshot --watch`, the service, any loop) started a new `osascript` for every pane list and screen read, ~100 a minute. Each one opened a new WindowServer connection; after 31–35 hours WindowServer crashed and logged the user out ("Window Server exited"), three times in four days. Every AppleScript call of a termbus process now goes through one long-lived `osascript` (JXA, each script compiled once), replaced every 1,000 calls to keep its memory flat. Measured on a Mac running the bridge: 72 new `osascript` a minute before, 0 after (one helper for 5 minutes). Reads are also about twice as fast (83 ms vs 185 ms). If the helper cannot start, termbus uses one `osascript` per call as before; `TERMBUS_OSA_HELPER=0` forces that. Commands behave the same.
+
 ## 0.7.0 — 2026-12-03
 
 - **Windows PCs are seats.** `termbus machine add <name> <user>@<pc>` from a Mac sets up a Windows PC: termbus there, the termbus host, and the link both ways. The host (`termbus host install`; Task Scheduler at sign-in, in the signed-in person's session) owns the PC's panes — ConPTY panes running PowerShell or an agent, each read through a headless xterm screen — and serves every termbus command over a per-user named pipe. `list`, `check`, `send`, `ask` (PowerShell sentinels with the exit code), `spawn` and `--notify` work there and from a Mac (`windows:w1.t1.p1`). Remote calls pass cmd.exe untouched as one base64url word (`--argv64`). `termbus host show <target>` shows a pane, live, in a Windows Terminal window on the PC's screen. See the README's "Windows PCs".

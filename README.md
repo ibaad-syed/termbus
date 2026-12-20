@@ -161,7 +161,7 @@ Under the hood: Claude Code's session is read from its per-process session file,
 
 ## How it works
 
-AppleScript automation reads pane screens and types into sessions; `ps` on each pane's tty identifies the occupant. On Windows the termbus host owns the panes (ConPTY + a headless xterm screen) and reads the process table instead (see [Windows PCs](#windows-pcs)). Shell commands are wrapped in sentinels that carry the exit code; agent prompts poll the TUI's busy/idle/prompt chrome. Long answers use `--mailbox`: the agent writes its full reply to a file instead of the screen.
+AppleScript automation reads pane screens and types into sessions, all through one long-lived `osascript` per termbus process (a new one every 1,000 calls), never one per call: each new `osascript` opens a WindowServer connection, and a bridge that started ~100 a minute crashed WindowServer after a day and a half. `TERMBUS_OSA_HELPER=0` goes back to one `osascript` per call. `ps` on each pane's tty identifies the occupant. On Windows the termbus host owns the panes (ConPTY + a headless xterm screen) and reads the process table instead (see [Windows PCs](#windows-pcs)). Shell commands are wrapped in sentinels that carry the exit code; agent prompts poll the TUI's busy/idle/prompt chrome. Long answers use `--mailbox`: the agent writes its full reply to a file instead of the screen.
 
 ## Requirements
 
